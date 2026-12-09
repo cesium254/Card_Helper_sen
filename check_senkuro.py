@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Senkuro Smart Auto-Trade & Bank Assistant v83.0
+Senkuro Smart Auto-Trade & Bank Assistant v86.0
 -----------------------------------------------
 - Рабочее окно авто-обменов: 09:00–18:00 по Киеву (ZoneInfo("Europe/Kyiv"), авто зимнее/летнее время).
 - Ультра-экономный расход украинского резидентского прокси (< 0.5 МБ/день):
@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v83.0"
+APP_VERSION_TAG = "v86.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -81,6 +81,11 @@ DAO_BANK_SLUG = os.environ.get("SENKURO_DAO_SLUG", "tpdao").strip() or "tpdao"
 DAO_BANK_URL = f"https://senkuro.com/users/{DAO_BANK_SLUG}"
 DAO_SITE_URL = "https://trading-platform-manga.xyz"
 BANK_ACCOUNTS_EXCLUDE = {BANK_ACCOUNT_SLUG.lower(), DAO_BANK_SLUG.lower(), "inquisition"}
+SENT_USER_COOLDOWN_SEC = 14 * 86400      # 14 дней: не более 1 предложения одному игроку раз в 2 недели
+DECLINED_USER_COOLDOWN_SEC = 30 * 86400  # 30 дней: если игрок отклонил обмен, не беспокоим его месяц
+DEFAULT_MANUAL_BLACKLIST: dict[str, dict[str, Any]] = {
+    "ldsa": {"reason": "manual_init", "ts": 0.0},  # Прощальный поклон — исключён навсегда по запросу
+}
 
 SENKURO_MAIN_TOKEN = os.environ.get("SENKURO_MAIN_TOKEN", "").strip()
 UKRAINE_PROXY_RAW = os.environ.get("UKRAINE_PROXY_URL", "").strip()
@@ -464,6 +469,10 @@ def load_trade_db() -> dict[str, Any]:
     default_db: dict[str, Any] = {
         "guild_blacklist": {},
         "banned_blacklist": {},  # owner_slug -> {"reason": ..., "ts": ts} (пропуск на 7 дней)
+        "manual_blacklist": {k: dict(v) for k, v in DEFAULT_MANUAL_BLACKLIST.items()},  # вечный ЧС (исключённые навсегда)
+        "sent_users": {},        # owner_slug -> ts (14 дней: не более 1 трейда человеку раз в 2 недели)
+        "declined_users": {},    # owner_slug -> ts (30 дней: отклонил наш обмен -> не беспокоим месяц)
+        "declined_seen": {},     # "owner_slug|cards_sig" -> ts (маркер уже просмотренных отказов)
         "shown_users": {},
         "sent_trades": {},       # "owner_slug|card_slug" -> ts (не шлём повторно 48 ч)
         "targets": {},
@@ -485,10 +494,56 @@ def load_trade_db() -> dict[str, Any]:
                     u_k: u_v for u_k, u_v in loaded.get("banned_blacklist", {}).items()
                     if isinstance(u_v, dict) and now_ts - float(u_v.get("ts") or 0) < 7 * 86400
                 }
+                loaded["sent_users"] = {
+                    str(u_k).strip().lower(): float(u_ts or 0)
+                    for u_k, u_ts in loaded.get("sent_users", {}).items()
+                    if now_ts - float(u_ts or 0) < SENT_USER_COOLDOWN_SEC
+                }
+                # Переносим свежие отправки из старого sent_trades ("owner|card") в sent_users, чтобы не спамить сразу после обновления
+                for st_k, st_ts in loaded.get("sent_trades", {}).items():
+                    if "|" in str(st_k) and now_ts - float(st_ts or 0) < SENT_USER_COOLDOWN_SEC:
+                        u_slug = str(st_k).split("|", 1)[0].strip().lower()
+                        if u_slug and float(st_ts or 0) > loaded["sent_users"].get(u_slug, 0.0):
+                            loaded["sent_users"][u_slug] = float(st_ts or 0)
+                loaded["declined_users"] = {
+                    str(u_k).strip().lower(): float(u_ts or 0)
+                    for u_k, u_ts in loaded.get("declined_users", {}).items()
+                    if now_ts - float(u_ts or 0) < DECLINED_USER_COOLDOWN_SEC
+                }
+                loaded["declined_seen"] = {
+                    str(d_k).strip().lower(): float(d_ts or 0)
+                    for d_k, d_ts in loaded.get("declined_seen", {}).items()
+                    if now_ts - float(d_ts or 0) < DECLINED_USER_COOLDOWN_SEC
+                }
+                mbl = {
+                    str(u_k).strip().lower(): u_v
+                    for u_k, u_v in loaded.get("manual_blacklist", {}).items()
+                    if str(u_k).strip()
+                }
+                for dk, dv in DEFAULT_MANUAL_BLACKLIST.items():
+                    mbl.setdefault(dk, dict(dv))
+                loaded["manual_blacklist"] = mbl
                 return loaded
         except Exception:
             pass
     return default_db
+
+
+def _is_user_blocked(owner_slug: Optional[str], db: dict[str, Any]) -> bool:
+    low = str(owner_slug or "").strip().lower()
+    if not low or low == MAIN_ACCOUNT_SLUG.lower() or low in BANK_ACCOUNTS_EXCLUDE:
+        return True
+    if low in db.get("manual_blacklist", {}):
+        return True
+    if low in db.get("guild_blacklist", {}):
+        return True
+    if low in db.get("banned_blacklist", {}):
+        return True
+    if low in db.get("sent_users", {}):
+        return True
+    if low in db.get("declined_users", {}):
+        return True
+    return False
 
 
 def save_trade_db(db: dict[str, Any]) -> None:
@@ -497,8 +552,14 @@ def save_trade_db(db: dict[str, Any]) -> None:
         db["targets"] = {k: v for k, v in db.get("targets", {}).items() if now - float(v.get("verified_at") or 0) < TARGET_TTL_SECONDS}
         db["scanned_cards"] = {k: ts for k, ts in db.get("scanned_cards", {}).items() if now - float(ts or 0) < TARGET_TTL_SECONDS}
         db["sent_trades"] = {k: ts for k, ts in db.get("sent_trades", {}).items() if now - float(ts or 0) < 48 * 3600}
+        db["sent_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("sent_users", {}).items() if now - float(ts or 0) < SENT_USER_COOLDOWN_SEC}
+        db["declined_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("declined_users", {}).items() if now - float(ts or 0) < DECLINED_USER_COOLDOWN_SEC}
+        db["declined_seen"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("declined_seen", {}).items() if now - float(ts or 0) < DECLINED_USER_COOLDOWN_SEC}
         db["guild_blacklist"] = {k: v for k, v in db.get("guild_blacklist", {}).items() if now - float(v.get("ts") or 0) < 14 * 86400}
         db["banned_blacklist"] = {k: v for k, v in db.get("banned_blacklist", {}).items() if now - float(v.get("ts") or 0) < 7 * 86400}
+        mbl = db.setdefault("manual_blacklist", {})
+        for dk, dv in DEFAULT_MANUAL_BLACKLIST.items():
+            mbl.setdefault(dk, dict(dv))
         TRADE_DB_FILE.write_text(json.dumps(db, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         log_debug(f"[DB SAVE WARN] {e}")
@@ -1034,11 +1095,229 @@ async def inspect_main_account(page: Page) -> dict[str, Any]:
     }
 
 
+def _is_real_decline_against_inventory(
+    offered_slugs: list[str],
+    offered_texts: list[str],
+    inv_slugs: set[str],
+    inv_names: set[str],
+) -> Optional[bool]:
+    """
+    Возвращает:
+      True  — все предложенные нами карты до сих пор лежат в нашем инвентаре (человек сам отклонил обмен),
+      False — хотя бы одна наша карта уже исчезла (авто-отмена после другого сработавшего обмена/банка),
+      None  — не удалось распознать предложенные карты (консервативно пропускаем).
+    """
+    clean_slugs = [str(s or "").strip().lower() for s in (offered_slugs or []) if str(s or "").strip()]
+    if clean_slugs:
+        return all(s in inv_slugs for s in clean_slugs)
+    clean_texts = [re.sub(r"\s+", " ", str(t or "").strip().lower()) for t in (offered_texts or []) if str(t or "").strip()]
+    if clean_texts:
+        return all(any(nm and nm in txt for nm in inv_names) for txt in clean_texts)
+    return None
+
+
+async def sync_declined_users_from_public_trades(
+    page: Page,
+    db: dict[str, Any],
+    my_cards: list[dict[str, Any]],
+) -> int:
+    """
+    Инкрементальная проверка вкладки «Отклонённые» на https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades
+    через бесплатный Opera VPN (0 байт UA-прокси).
+    Идёт сверху вниз (от новых к старым) по исходящим обменам (где cesium254 сверху) и останавливается СРАЗУ, как только:
+      1) встречает отказ, который уже есть в базе (declined_seen / declined_users) — ниже всё уже проверялось ранее;
+      2) встречает первый обмен, где хотя бы одной нашей предложенной карты уже нет в инвентаре (авто-отмена) — не штрафует и останавливается.
+    """
+    added = 0
+    stop_reason = "end_of_list"
+    try:
+        inv_slugs = {
+            str(c.get("slug") or "").strip().lower()
+            for c in (my_cards or [])
+            if int(c.get("qty") or 0) > 0 and c.get("slug")
+        }
+        inv_names = {
+            re.sub(r"\s+", " ", str(c.get("name") or "").strip().lower())
+            for c in (my_cards or [])
+            if int(c.get("qty") or 0) > 0 and c.get("name")
+        }
+        if not inv_slugs and not inv_names:
+            return 0
+
+        trades_url = f"https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades"
+        await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(random.uniform(1.6, 2.2))
+
+        # Кликаем вкладку «Отклонённые» (по умолчанию открыта «Все»)
+        clicked_tab = await page.evaluate(
+            """() => {
+                const btns = Array.from(document.querySelectorAll('button, a, div[role="tab"], span'));
+                for (const b of btns) {
+                    const t = (b.textContent || '').trim().toLowerCase();
+                    if (t === 'отклонённые' || t === 'отклоненные') {
+                        b.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        )
+        if clicked_tab:
+            await asyncio.sleep(random.uniform(1.6, 2.2))
+
+        now_ts = time.time()
+        declined_map = db.setdefault("declined_users", {})
+        declined_seen = db.setdefault("declined_seen", {})
+        prev_declined_seen: set[str] = set(declined_seen.keys())
+        targets_map = db.get("targets", {})
+        processed_sigs_this_run: set[str] = set()
+        stopped = False
+
+        # Листаем вниз порциями без жёсткого лимита в 24 карточки, пока не сработает точка остановки
+        for scroll_step in range(12):
+            cards_data = await page.evaluate(
+                """(mainSlug) => {
+                    const results = [];
+                    const seenBoxes = new Set();
+                    const mainLow = (mainSlug || '').toLowerCase();
+                    const allEls = Array.from(document.querySelectorAll('div, span, p, button'));
+
+                    for (const el of allEls) {
+                        const txt = (el.textContent || '').trim().toLowerCase();
+                        if (txt !== 'отклонён' && txt !== 'отклонен') continue;
+                        if (el.children && el.children.length > 2) continue;
+
+                        const bannerRect = el.getBoundingClientRect();
+                        if (!bannerRect || bannerRect.height === 0) continue;
+                        const bannerY = bannerRect.top;
+
+                        let box = el.parentElement;
+                        for (let step = 0; step < 9 && box && box !== document.body; step++) {
+                            const uLinks = Array.from(box.querySelectorAll('a[href*="/users/"]'));
+                            const slugsSet = new Set();
+                            for (const a of uLinks) {
+                                const m = (a.getAttribute('href') || '').match(/\/users\/([^/?#]+)/i);
+                                if (m && m[1]) slugsSet.add(m[1].trim().toLowerCase());
+                            }
+                            if (slugsSet.size >= 2 && slugsSet.size <= 4) {
+                                if (seenBoxes.has(box)) break;
+                                seenBoxes.add(box);
+
+                                const topUsers = new Set();
+                                const bottomUsers = new Set();
+                                for (const a of uLinks) {
+                                    const m = (a.getAttribute('href') || '').match(/\/users\/([^/?#]+)/i);
+                                    if (!m || !m[1]) continue;
+                                    const s = m[1].trim().toLowerCase();
+                                    const r = a.getBoundingClientRect();
+                                    if (r.top < bannerY) topUsers.add(s);
+                                    else if (r.top > bannerY) bottomUsers.add(s);
+                                }
+
+                                // Только исходящие обмены (cesium254 сверху)
+                                if (!topUsers.has(mainLow)) break;
+                                let counterparty = '';
+                                for (const s of bottomUsers) {
+                                    if (s && s !== mainLow) { counterparty = s; break; }
+                                }
+                                if (!counterparty) break;
+
+                                const offeredSlugs = new Set();
+                                const cardLinks = Array.from(box.querySelectorAll('a[href*="/cards/"]'));
+                                for (const cl of cardLinks) {
+                                    const cr = cl.getBoundingClientRect();
+                                    if (cr.bottom <= bannerY + 6) {
+                                        const cm = (cl.getAttribute('href') || '').match(/\/cards\/([^/?#]+)/i);
+                                        if (cm && cm[1]) offeredSlugs.add(cm[1].trim().toLowerCase());
+                                    }
+                                }
+
+                                const offeredTexts = [];
+                                if (offeredSlugs.size === 0) {
+                                    const imgs = Array.from(box.querySelectorAll('img'));
+                                    for (const im of imgs) {
+                                        const ir = im.getBoundingClientRect();
+                                        if (ir.width < 65 || ir.height < 80 || ir.bottom > bannerY + 10) continue;
+                                        const tile = im.closest('a, button, div') || im.parentElement;
+                                        const alt = (im.getAttribute('alt') || '').trim();
+                                        const tileTxt = tile ? (tile.textContent || '').trim() : '';
+                                        const combined = (alt + ' ' + tileTxt).trim();
+                                        if (combined) offeredTexts.push(combined);
+                                    }
+                                }
+
+                                results.push({
+                                    counterparty,
+                                    offered_slugs: Array.from(offeredSlugs),
+                                    offered_texts: offeredTexts,
+                                });
+                                break;
+                            }
+                            if (slugsSet.size > 4) break;
+                            box = box.parentElement;
+                        }
+                    }
+                    return results;
+                }""",
+                MAIN_ACCOUNT_SLUG,
+            )
+
+            new_items_in_step = 0
+            for item in (cards_data or []):
+                s = str(item.get("counterparty") or "").strip().lower()
+                if not s or s == MAIN_ACCOUNT_SLUG.lower() or s in BANK_ACCOUNTS_EXCLUDE:
+                    continue
+                o_slugs = sorted(str(x).strip().lower() for x in (item.get("offered_slugs") or []) if str(x).strip())
+                o_texts = sorted(re.sub(r"\s+", " ", str(x).strip().lower())[:40] for x in (item.get("offered_texts") or []) if str(x).strip())
+                sig = f"{s}|{'+'.join(o_slugs) if o_slugs else '+'.join(o_texts)}"
+                if sig in processed_sigs_this_run:
+                    continue
+                processed_sigs_this_run.add(sig)
+                new_items_in_step += 1
+
+                # Точка остановки №1: этот конкретный отказ уже был проверен в прошлом запуске -> ниже всё уже проверено
+                if sig in prev_declined_seen:
+                    stop_reason = f"already_seen:{s}"
+                    stopped = True
+                    break
+
+                verdict = _is_real_decline_against_inventory(
+                    item.get("offered_slugs") or [],
+                    item.get("offered_texts") or [],
+                    inv_slugs,
+                    inv_names,
+                )
+                # Точка остановки №2: первая карточка, которой уже нет в инвентаре (авто-отмена) -> не берём в базу и выходим
+                if verdict is False:
+                    stop_reason = f"missing_card_stop:{s}"
+                    stopped = True
+                    break
+                if verdict is True:
+                    declined_map[s] = now_ts
+                    declined_seen[sig] = now_ts
+                    added += 1
+                    for tk in [k for k, v in list(targets_map.items()) if str((v or {}).get("user_slug") or "").strip().lower() == s]:
+                        targets_map.pop(tk, None)
+
+            if stopped or (scroll_step > 0 and new_items_in_step == 0):
+                break
+            try:
+                await page.evaluate("() => window.scrollBy(0, 1300)")
+                await asyncio.sleep(1.0)
+            except Exception:
+                break
+
+        if added > 0 or stop_reason != "end_of_list":
+            log_debug(
+                f"[DECLINED SYNC] Новых реальных отказов: +{added} (стоп: {stop_reason}, всего в 30-дн. списке: {len(declined_map)})"
+            )
+    except Exception as e:
+        log_debug(f"[DECLINED SYNC WARN] {e}")
+    return added
+
 async def check_owner_profile_and_card(page: Page, owner_slug: str, card_slug: str, db: dict[str, Any]) -> tuple[bool, Optional[dict[str, str]]]:
     low_slug = owner_slug.strip().lower()
-    if not low_slug or low_slug == MAIN_ACCOUNT_SLUG.lower() or low_slug in BANK_ACCOUNTS_EXCLUDE:
-        return False, None
-    if low_slug in db["guild_blacklist"] or low_slug in db.get("banned_blacklist", {}):
+    if _is_user_blocked(low_slug, db):
         return False, None
 
     try:
@@ -1221,7 +1500,7 @@ async def scan_cards_batch_into_db(
                         if STOP_FLAG or stats["new_targets"] >= stop_when_found:
                             break
                         key = f"{o_slug.lower()}|{c_slug.lower()}"
-                        if key in db["targets"] or o_slug.lower() in db["guild_blacklist"] or o_slug.lower() in db.get("banned_blacklist", {}):
+                        if key in db["targets"] or _is_user_blocked(o_slug, db):
                             continue
                         stats["owners_checked"] += 1
                         ok, ids_obj = await check_owner_profile_and_card(pg, o_slug, c_slug, db)
@@ -1854,6 +2133,10 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             page = await ctx.new_page()
             try:
                 my_data = await inspect_main_account(page)
+                if my_data and not my_data.get("self_banned"):
+                    _db_decl = load_trade_db()
+                    if await sync_declined_users_from_public_trades(page, _db_decl, my_data.get("cards") or []) > 0:
+                        save_trade_db(_db_decl)
             finally:
                 await ctx.close()
                 await browser.close()
@@ -1911,8 +2194,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             if t.get("rank") in active_ranks
             and t.get("user_id")
             and t.get("card_id")
-            and str(t.get("user_slug") or "").strip().lower() not in BANK_ACCOUNTS_EXCLUDE
-            and str(t.get("user_slug") or "").strip().lower() not in cur_db.get("banned_blacklist", {})
+            and not _is_user_blocked(t.get("user_slug"), cur_db)
             and now - float(t.get("verified_at") or 0) < TARGET_TTL_SECONDS
             and k not in cur_db.get("sent_trades", {})
         ]
@@ -1969,6 +2251,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             if t.get("rank") == rank
             and bp["min_net"] <= float(t.get("net_price") or 0) <= bp["max_net"]
             and t.get("user_id") not in used_user_ids_wave
+            and not _is_user_blocked(t.get("user_slug"), db)
             and k not in db.get("sent_trades", {})
         ]
         if not bp_targets:
@@ -1986,7 +2269,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
         for t_key, t_obj in bp_targets:
             if sent_count >= remaining_slots or batch_sent >= effective_cap or STOP_FLAG:
                 break
-            if t_obj["user_id"] in used_user_ids_wave:
+            if t_obj["user_id"] in used_user_ids_wave or _is_user_blocked(t_obj.get("user_slug"), db):
                 continue
 
             if sent_count > 0:
@@ -2012,9 +2295,11 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                 sent_count += 1
                 batch_sent += 1
                 used_user_ids_wave.add(t_obj["user_id"])
-                recent_ts.append(time.time())
-                db["sent_trades"][t_key] = time.time()
+                now_sent = time.time()
+                recent_ts.append(now_sent)
+                db["sent_trades"][t_key] = now_sent
                 u_slug = t_obj["user_slug"]
+                db.setdefault("sent_users", {})[str(u_slug).strip().lower()] = now_sent
                 u_link = f"<a href='https://senkuro.com/users/{u_slug}'>{u_slug}</a>"
                 net_p = float(t_obj.get("net_price") or 0)
                 est_prof = net_p - bp["cost"]
@@ -2074,6 +2359,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                 if t.get("rank") == rank2
                 and bp2["min_net"] <= float(t.get("net_price") or 0) <= bp2["max_net"]
                 and t.get("user_id") not in used_user_ids_wave
+                and not _is_user_blocked(t.get("user_slug"), db)
                 and k not in db.get("sent_trades", {})
             ]
             if len(bp2_targets) < need_more:
@@ -2093,6 +2379,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                     if t.get("rank") == rank2
                     and bp2["min_net"] <= float(t.get("net_price") or 0) <= bp2["max_net"]
                     and t.get("user_id") not in used_user_ids_wave
+                    and not _is_user_blocked(t.get("user_slug"), db)
                     and k not in db.get("sent_trades", {})
                 ]
             if not bp2_targets:
@@ -2108,7 +2395,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             for t_key, t_obj in bp2_targets:
                 if sent_count >= remaining_slots or STOP_FLAG:
                     break
-                if t_obj["user_id"] in used_user_ids_wave:
+                if t_obj["user_id"] in used_user_ids_wave or _is_user_blocked(t_obj.get("user_slug"), db):
                     continue
                 if sent_count > 0:
                     await asyncio.sleep(random.uniform(22.0, 48.0))
@@ -2132,9 +2419,11 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                     sent_count += 1
                     batch2_sent += 1
                     used_user_ids_wave.add(t_obj["user_id"])
-                    recent_ts.append(time.time())
-                    db["sent_trades"][t_key] = time.time()
+                    now_sent2 = time.time()
+                    recent_ts.append(now_sent2)
+                    db["sent_trades"][t_key] = now_sent2
                     u_slug = t_obj["user_slug"]
+                    db.setdefault("sent_users", {})[str(u_slug).strip().lower()] = now_sent2
                     u_link = f"<a href='https://senkuro.com/users/{u_slug}'>{u_slug}</a>"
                     net_p = float(t_obj.get("net_price") or 0)
                     est_prof = net_p - bp2["cost"]
@@ -2386,7 +2675,7 @@ async def run_find_trades_for_my_ranks() -> None:
     def _pick_ready(cur_db: dict[str, Any]):
         out = [
             (k, t) for k, t in cur_db.get("targets", {}).items()
-            if t.get("rank") in fodder_ranks and now - float(t.get("verified_at") or 0) < TARGET_TTL_SECONDS and k not in cur_db.get("shown_users", {})
+            if t.get("rank") in fodder_ranks and not _is_user_blocked(t.get("user_slug"), cur_db) and now - float(t.get("verified_at") or 0) < TARGET_TTL_SECONDS and k not in cur_db.get("shown_users", {})
         ]
         out.sort(key=lambda x: float(x[1].get("net_price") or 0), reverse=True)
         return out
