@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Senkuro Smart Auto-Trade & Bank Assistant v86.0
+Senkuro Smart Auto-Trade & Bank Assistant v87.0
 -----------------------------------------------
 - Рабочее окно авто-обменов: 09:00–18:00 по Киеву (ZoneInfo("Europe/Kyiv"), авто зимнее/летнее время).
 - Ультра-экономный расход украинского резидентского прокси (< 0.5 МБ/день):
@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v86.0"
+APP_VERSION_TAG = "v87.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -88,6 +88,7 @@ DEFAULT_MANUAL_BLACKLIST: dict[str, dict[str, Any]] = {
 }
 
 SENKURO_MAIN_TOKEN = os.environ.get("SENKURO_MAIN_TOKEN", "").strip()
+SENKURO_TRADE_CHECK_RAW = os.environ.get("SENKURO_TRADE_CHECK", "").strip()
 UKRAINE_PROXY_RAW = os.environ.get("UKRAINE_PROXY_URL", "").strip()
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -98,6 +99,7 @@ SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 DEBUG_LOG_FILE = Path("/tmp/senkuro_trader_debug.log")
 TG_OFFSET_FILE = Path("/tmp/tg_offset.txt")
 EARLY_QUEUE_FILE = Path("/tmp/senkuro_early_queue.jsonl")
+TRADE_CHECK_COOKIES_FILE = SESSIONS_DIR / "trade_check_cookies.json"
 
 SENKUTOOLS_AMO_API_URL = "https://addons.mozilla.org/api/v5/addons/addon/senkutools/"
 SENKUTOOLS_AMO_PAGE_URL = "https://addons.mozilla.org/ru/firefox/addon/senkutools/"
@@ -1116,21 +1118,74 @@ def _is_real_decline_against_inventory(
     return None
 
 
+async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
+    """Авторизуется под техническим аккаунтом из секрета SENKURO_TRADE_CHECK (email:password) через бесплатный VPN."""
+    if ":" not in SENKURO_TRADE_CHECK_RAW:
+        return False
+    email_val, pass_val = SENKURO_TRADE_CHECK_RAW.split(":", 1)
+    email_val, pass_val = email_val.strip(), pass_val.strip()
+    if not email_val or not pass_val:
+        return False
+    try:
+        await page.goto("https://senkuro.com/login", wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(random.uniform(1.8, 2.6))
+
+        email_loc = page.locator(
+            'input[type="email"], input[name="email"], input[name="login"], input[name="username"], '
+            'input[placeholder*="почт" i], input[placeholder*="email" i], input[placeholder*="логин" i]'
+        ).first
+        if await email_loc.count() == 0:
+            email_loc = page.locator('input[type="text"]').first
+        pass_loc = page.locator('input[type="password"]').first
+        if await email_loc.count() == 0 or await pass_loc.count() == 0:
+            log_debug("[DECLINED SYNC WARN] Не найдены поля логина/пароля на /login.")
+            return False
+
+        await email_loc.fill(email_val)
+        await asyncio.sleep(0.3)
+        await pass_loc.fill(pass_val)
+        await asyncio.sleep(0.3)
+
+        btn_loc = page.locator('button[type="submit"], button:has-text("Войти"), button:has-text("Вход")').first
+        if await btn_loc.count() > 0:
+            await btn_loc.click()
+        else:
+            await pass_loc.press("Enter")
+        await asyncio.sleep(random.uniform(3.2, 4.2))
+
+        cookies = await ctx.cookies()
+        if cookies:
+            try:
+                TRADE_CHECK_COOKIES_FILE.write_text(json.dumps(cookies, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+        log_debug("[DECLINED SYNC] Технический аккаунт SENKURO_TRADE_CHECK авторизован.")
+        return True
+    except Exception as e:
+        log_debug(f"[DECLINED SYNC LOGIN WARN] {e}")
+        return False
+
+
 async def sync_declined_users_from_public_trades(
     page: Page,
+    ctx: BrowserContext,
     db: dict[str, Any],
     my_cards: list[dict[str, Any]],
 ) -> int:
     """
     Инкрементальная проверка вкладки «Отклонённые» на https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades
-    через бесплатный Opera VPN (0 байт UA-прокси).
+    под техническим аккаунтом SENKURO_TRADE_CHECK через бесплатный Opera VPN (0 байт UA-прокси).
     Идёт сверху вниз (от новых к старым) по исходящим обменам (где cesium254 сверху) и останавливается СРАЗУ, как только:
-      1) встречает отказ, который уже есть в базе (declined_seen / declined_users) — ниже всё уже проверялось ранее;
+      1) встречает отказ, который уже был проверен в прошлом запуске (prev_declined_seen) — ниже всё уже проверено;
       2) встречает первый обмен, где хотя бы одной нашей предложенной карты уже нет в инвентаре (авто-отмена) — не штрафует и останавливается.
     """
     added = 0
     stop_reason = "end_of_list"
     try:
+        if ":" not in SENKURO_TRADE_CHECK_RAW:
+            log_debug("[DECLINED SYNC] Секрет SENKURO_TRADE_CHECK не задан — пропускаю проверку отклонённых.")
+            return 0
+
         inv_slugs = {
             str(c.get("slug") or "").strip().lower()
             for c in (my_cards or [])
@@ -1144,27 +1199,44 @@ async def sync_declined_users_from_public_trades(
         if not inv_slugs and not inv_names:
             return 0
 
+        if TRADE_CHECK_COOKIES_FILE.exists():
+            try:
+                saved_ck = json.loads(TRADE_CHECK_COOKIES_FILE.read_text(encoding="utf-8"))
+                if isinstance(saved_ck, list) and saved_ck:
+                    await ctx.add_cookies(saved_ck)
+            except Exception:
+                pass
+
         trades_url = f"https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades"
         await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(random.uniform(1.6, 2.2))
+        await asyncio.sleep(random.uniform(1.8, 2.4))
 
-        # Кликаем вкладку «Отклонённые» (по умолчанию открыта «Все»)
-        clicked_tab = await page.evaluate(
-            """() => {
-                const btns = Array.from(document.querySelectorAll('button, a, div[role="tab"], span'));
-                for (const b of btns) {
-                    const t = (b.textContent || '').trim().toLowerCase();
-                    if (t === 'отклонённые' || t === 'отклоненные') {
-                        b.click();
-                        return true;
+        async def _click_declined_tab() -> bool:
+            return bool(await page.evaluate(
+                """() => {
+                    const btns = Array.from(document.querySelectorAll('button, a, div[role="tab"], span'));
+                    for (const b of btns) {
+                        const t = (b.textContent || '').trim().toLowerCase();
+                        if (t === 'отклонённые' || t === 'отклоненные') {
+                            b.click();
+                            return true;
+                        }
                     }
-                }
-                return false;
-            }"""
-        )
-        if clicked_tab:
-            await asyncio.sleep(random.uniform(1.6, 2.2))
+                    return false;
+                }"""
+            ))
 
+        clicked_tab = await _click_declined_tab()
+        if not clicked_tab:
+            if not await _login_trade_check_account(page, ctx):
+                return 0
+            await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
+            await asyncio.sleep(random.uniform(1.8, 2.4))
+            clicked_tab = await _click_declined_tab()
+            if not clicked_tab:
+                log_debug("[DECLINED SYNC WARN] Вкладка «Отклонённые» не найдена даже после входа.")
+                return 0
+        await asyncio.sleep(random.uniform(1.8, 2.4))
         now_ts = time.time()
         declined_map = db.setdefault("declined_users", {})
         declined_seen = db.setdefault("declined_seen", {})
@@ -2133,10 +2205,15 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             page = await ctx.new_page()
             try:
                 my_data = await inspect_main_account(page)
-                if my_data and not my_data.get("self_banned"):
-                    _db_decl = load_trade_db()
-                    if await sync_declined_users_from_public_trades(page, _db_decl, my_data.get("cards") or []) > 0:
-                        save_trade_db(_db_decl)
+                if my_data and not my_data.get("self_banned") and ":" in SENKURO_TRADE_CHECK_RAW:
+                    ctx_chk = await browser.new_context(proxy=p_cfg)
+                    page_chk = await ctx_chk.new_page()
+                    try:
+                        _db_decl = load_trade_db()
+                        if await sync_declined_users_from_public_trades(page_chk, ctx_chk, _db_decl, my_data.get("cards") or []) > 0:
+                            save_trade_db(_db_decl)
+                    finally:
+                        await ctx_chk.close()
             finally:
                 await ctx.close()
                 await browser.close()

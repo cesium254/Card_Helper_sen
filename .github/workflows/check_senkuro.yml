@@ -1,4 +1,4 @@
-name: Senkuro Auto-Trade Assistant v86.0
+name: Senkuro Auto-Trade Assistant v87.0
 
 on:
   push:
@@ -76,7 +76,7 @@ jobs:
               f.write(str(offset))
 
           if EVENT_NAME == "push":
-              send("⏳ <b>Обновление v86.0 получено! Перезапускаю сервер (~15 сек)...</b>")
+              send("⏳ <b>Обновление v87.0 получено! Перезапускаю сервер (~15 сек)...</b>")
 
           start_ts = time.time()
           while not os.path.exists("/tmp/senkuro_main_ready.flag") and (time.time() - start_ts < 65):
@@ -135,11 +135,12 @@ jobs:
             chmod +x bin/opera-proxy 2>/dev/null || true
           fi
 
-      - name: Run Senkuro Auto-Trade v86.0 (Part 1 — Hours 0 to 4.1)
+      - name: Run Senkuro Auto-Trade v87.0 (Part 1 — Hours 0 to 4.1)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '457787014' }}
           SENKURO_MAIN_TOKEN: ${{ secrets.SENKURO_MAIN_TOKEN }}
+          SENKURO_TRADE_CHECK: ${{ secrets.SENKURO_TRADE_CHECK }}
           UKRAINE_PROXY_URL: ${{ secrets.UKRAINE_PROXY_URL }}
           GH_STATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -210,11 +211,12 @@ jobs:
             chmod +x bin/opera-proxy 2>/dev/null || true
           fi
 
-      - name: Run Senkuro Auto-Trade v86.0 (Part 2 — Hours 4.1 to 8.2)
+      - name: Run Senkuro Auto-Trade v87.0 (Part 2 — Hours 4.1 to 8.2)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '457787014' }}
           SENKURO_MAIN_TOKEN: ${{ secrets.SENKURO_MAIN_TOKEN }}
+          SENKURO_TRADE_CHECK: ${{ secrets.SENKURO_TRADE_CHECK }}
           UKRAINE_PROXY_URL: ${{ secrets.UKRAINE_PROXY_URL }}
           GH_STATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -283,11 +285,12 @@ jobs:
             chmod +x bin/opera-proxy 2>/dev/null || true
           fi
 
-      - name: Run Senkuro Auto-Trade v86.0 (Part 3 — Hours 8.2 to 12.3)
+      - name: Run Senkuro Auto-Trade v87.0 (Part 3 — Hours 8.2 to 12.3)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '457787014' }}
           SENKURO_MAIN_TOKEN: ${{ secrets.SENKURO_MAIN_TOKEN }}
+          SENKURO_TRADE_CHECK: ${{ secrets.SENKURO_TRADE_CHECK }}
           UKRAINE_PROXY_URL: ${{ secrets.UKRAINE_PROXY_URL }}
           GH_STATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
