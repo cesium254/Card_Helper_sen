@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Senkuro Smart Auto-Trade & Bank Assistant v87.0
+Senkuro Smart Auto-Trade & Bank Assistant v88.0
 -----------------------------------------------
 - Рабочее окно авто-обменов: 09:00–18:00 по Киеву (ZoneInfo("Europe/Kyiv"), авто зимнее/летнее время).
 - Ультра-экономный расход украинского резидентского прокси (< 0.5 МБ/день):
@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v87.0"
+APP_VERSION_TAG = "v88.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -1166,26 +1166,155 @@ async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
         return False
 
 
+def _extract_declined_trades_from_gql_payload(payload: Any, main_slug: str) -> list[dict[str, Any]]:
+    """Рекурсивно извлекает исходящие отклонённые обмены из GraphQL-ответа Senkuro."""
+    found: list[dict[str, Any]] = []
+    main_low = (main_slug or "").strip().lower()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, list):
+            for el in obj:
+                _walk(el)
+            return
+        if not isinstance(obj, dict):
+            return
+        # Ищем объект обмена: есть sender/initiator/fromUser и receiver/recipient/toUser (или users) + status
+        status = str(obj.get("status") or obj.get("state") or "").strip().upper()
+        sender = obj.get("sender") or obj.get("initiator") or obj.get("fromUser") or obj.get("creator")
+        receiver = obj.get("receiver") or obj.get("recipient") or obj.get("toUser") or obj.get("targetUser")
+        if isinstance(sender, dict) and isinstance(receiver, dict) and (
+            not status or any(k in status for k in ("DECLIN", "REJECT", "CANCEL"))
+        ):
+            s_slug = str(sender.get("slug") or sender.get("username") or "").strip().lower()
+            r_slug = str(receiver.get("slug") or receiver.get("username") or "").strip().lower()
+            if s_slug == main_low and r_slug and r_slug != main_low:
+                raw_offer = obj.get("offer") or obj.get("offeredCards") or obj.get("senderCards") or obj.get("fromCards") or []
+                if isinstance(raw_offer, dict):
+                    raw_offer = raw_offer.get("edges") or raw_offer.get("nodes") or []
+                o_slugs: list[str] = []
+                o_texts: list[str] = []
+                for it in (raw_offer if isinstance(raw_offer, list) else []):
+                    if not isinstance(it, dict):
+                        continue
+                    node = it.get("node") if isinstance(it.get("node"), dict) else it
+                    c_obj = node.get("card") if isinstance(node.get("card"), dict) else node
+                    c_slug = str(c_obj.get("slug") or "").strip().lower()
+                    c_name = str(c_obj.get("name") or c_obj.get("title") or "").strip()
+                    if c_slug:
+                        o_slugs.append(c_slug)
+                    if c_name:
+                        o_texts.append(c_name)
+                if o_slugs or o_texts:
+                    found.append({
+                        "trade_id": str(obj.get("id") or "").strip(),
+                        "counterparty": r_slug,
+                        "offered_slugs": o_slugs,
+                        "offered_texts": o_texts,
+                    })
+                    return
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _walk(v)
+
+    _walk(payload)
+    return found
+
+
+def _process_declined_trade_items(
+    items: list[dict[str, Any]],
+    db: dict[str, Any],
+    inv_slugs: set[str],
+    inv_names: set[str],
+    prev_declined_seen: set[str],
+    processed_sigs: set[str],
+    first_run_limit: int = 10,
+) -> dict[str, Any]:
+    """
+    Чистая 2-режимная обработка исходящих отклонённых обменов (сверху вниз, от новых к старым):
+    - Режим 1 (первый запуск, prev_declined_seen пуст): проверяет первые `first_run_limit` (10) исходящих обменов,
+      не останавливаясь на авто-отменах. Реальные отказы -> 30 дней в declined_users; авто-отмены -> пропуск без штрафа;
+      все просмотренные обмены запоминаются в declined_seen как точка отсчёта.
+    - Режим 2 (последующие запуски): идёт сверху вниз, пока не встретит уже знакомый обмен из prev_declined_seen.
+      Авто-отмены по пути просто пропускает (не обрывая проверку), реальные отказы -> 30 дней в declined_users.
+    """
+    is_first_run = len(prev_declined_seen) == 0
+    now_ts = time.time()
+    declined_map = db.setdefault("declined_users", {})
+    declined_seen = db.setdefault("declined_seen", {})
+    targets_map = db.get("targets", {})
+
+    checked = 0
+    added = 0
+    skipped_missing = 0
+    stop_reason = ""
+
+    for item in (items or []):
+        s = str(item.get("counterparty") or "").strip().lower()
+        if not s or s == MAIN_ACCOUNT_SLUG.lower() or s in BANK_ACCOUNTS_EXCLUDE:
+            continue
+        t_id = str(item.get("trade_id") or "").strip()
+        o_slugs = sorted(str(x).strip().lower() for x in (item.get("offered_slugs") or []) if str(x).strip())
+        o_texts = sorted(re.sub(r"\s+", " ", str(x).strip().lower())[:40] for x in (item.get("offered_texts") or []) if str(x).strip())
+        sig = f"id:{t_id}" if t_id else f"{s}|{'+'.join(o_slugs) if o_slugs else '+'.join(o_texts)}"
+        if sig in processed_sigs:
+            continue
+
+        # В обычном режиме (не первый запуск) останавливаемся сразу на уже знакомом обмене из прошлого запуска
+        if not is_first_run and sig in prev_declined_seen:
+            stop_reason = f"already_seen:{s}"
+            break
+
+        processed_sigs.add(sig)
+        checked += 1
+        declined_seen[sig] = now_ts
+
+        verdict = _is_real_decline_against_inventory(
+            item.get("offered_slugs") or [],
+            item.get("offered_texts") or [],
+            inv_slugs,
+            inv_names,
+        )
+        if verdict is True:
+            if s not in declined_map:
+                declined_map[s] = now_ts
+                added += 1
+            for tk in [k for k, v in list(targets_map.items()) if str((v or {}).get("user_slug") or "").strip().lower() == s]:
+                targets_map.pop(tk, None)
+        elif verdict is False:
+            skipped_missing += 1
+
+        if is_first_run and len(processed_sigs) >= first_run_limit:
+            stop_reason = f"first_run_limit:{first_run_limit}"
+            break
+
+    return {
+        "checked": checked,
+        "added": added,
+        "skipped_missing": skipped_missing,
+        "stop_reason": stop_reason,
+        "mode": "first10" if is_first_run else "incremental",
+    }
+
+
 async def sync_declined_users_from_public_trades(
     page: Page,
     ctx: BrowserContext,
     db: dict[str, Any],
     my_cards: list[dict[str, Any]],
-) -> int:
+) -> bool:
     """
-    Инкрементальная проверка вкладки «Отклонённые» на https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades
+    Проверка вкладки «Отклонённые» на https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades
     под техническим аккаунтом SENKURO_TRADE_CHECK через бесплатный Opera VPN (0 байт UA-прокси).
-    Идёт сверху вниз (от новых к старым) по исходящим обменам (где cesium254 сверху) и останавливается СРАЗУ, как только:
-      1) встречает отказ, который уже был проверен в прошлом запуске (prev_declined_seen) — ниже всё уже проверено;
-      2) встречает первый обмен, где хотя бы одной нашей предложенной карты уже нет в инвентаре (авто-отмена) — не штрафует и останавливается.
+    Возвращает True, если база (declined_users или declined_seen) обновилась и требует сохранения.
     """
-    added = 0
+    total_checked = 0
+    total_added = 0
+    total_skipped = 0
     stop_reason = "end_of_list"
-    try:
-        if ":" not in SENKURO_TRADE_CHECK_RAW:
-            log_debug("[DECLINED SYNC] Секрет SENKURO_TRADE_CHECK не задан — пропускаю проверку отклонённых.")
-            return 0
+    source_used = "none"
+    gql_captured: list[dict[str, Any]] = []
 
+    try:
         inv_slugs = {
             str(c.get("slug") or "").strip().lower()
             for c in (my_cards or [])
@@ -1197,7 +1326,8 @@ async def sync_declined_users_from_public_trades(
             if int(c.get("qty") or 0) > 0 and c.get("name")
         }
         if not inv_slugs and not inv_names:
-            return 0
+            log_debug("[DECLINED SYNC] Инвентарь пуст — пропускаю проверку.")
+            return False
 
         if TRADE_CHECK_COOKIES_FILE.exists():
             try:
@@ -1207,9 +1337,23 @@ async def sync_declined_users_from_public_trades(
             except Exception:
                 pass
 
+        async def _on_resp(resp: Any) -> None:
+            try:
+                u = str(resp.url or "").lower()
+                if "graphql" not in u or resp.status != 200:
+                    return
+                data = await resp.json()
+                extracted = _extract_declined_trades_from_gql_payload(data, MAIN_ACCOUNT_SLUG)
+                if extracted:
+                    gql_captured.extend(extracted)
+            except Exception:
+                pass
+
+        page.on("response", _on_resp)
+
         trades_url = f"https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades"
         await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(random.uniform(1.8, 2.4))
+        await asyncio.sleep(random.uniform(2.0, 2.6))
 
         async def _click_declined_tab() -> bool:
             return bool(await page.evaluate(
@@ -1229,163 +1373,147 @@ async def sync_declined_users_from_public_trades(
         clicked_tab = await _click_declined_tab()
         if not clicked_tab:
             if not await _login_trade_check_account(page, ctx):
-                return 0
+                log_debug(f"[DECLINED SYNC] Не удалось войти под SENKURO_TRADE_CHECK (url={page.url}).")
+                return False
+            gql_captured.clear()
             await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
-            await asyncio.sleep(random.uniform(1.8, 2.4))
+            await asyncio.sleep(random.uniform(2.0, 2.6))
             clicked_tab = await _click_declined_tab()
             if not clicked_tab:
-                log_debug("[DECLINED SYNC WARN] Вкладка «Отклонённые» не найдена даже после входа.")
-                return 0
-        await asyncio.sleep(random.uniform(1.8, 2.4))
-        now_ts = time.time()
-        declined_map = db.setdefault("declined_users", {})
-        declined_seen = db.setdefault("declined_seen", {})
-        prev_declined_seen: set[str] = set(declined_seen.keys())
-        targets_map = db.get("targets", {})
-        processed_sigs_this_run: set[str] = set()
-        stopped = False
+                log_debug(f"[DECLINED SYNC WARN] Вкладка «Отклонённые» не найдена даже после входа (url={page.url}).")
+                return False
+        gql_captured.clear()
+        await asyncio.sleep(random.uniform(2.0, 2.6))
 
-        # Листаем вниз порциями без жёсткого лимита в 24 карточки, пока не сработает точка остановки
+        prev_declined_seen: set[str] = set(db.get("declined_seen", {}).keys())
+        processed_sigs: set[str] = set()
+        mode_tag = "first10" if not prev_declined_seen else "incremental"
+
         for scroll_step in range(12):
-            cards_data = await page.evaluate(
-                """(mainSlug) => {
-                    const results = [];
-                    const seenBoxes = new Set();
-                    const mainLow = (mainSlug || '').toLowerCase();
-                    const allEls = Array.from(document.querySelectorAll('div, span, p, button'));
+            items_batch: list[dict[str, Any]] = []
+            if gql_captured:
+                items_batch = list(gql_captured)
+                gql_captured.clear()
+                source_used = "gql"
+            else:
+                dom_items = await page.evaluate(
+                    """(mainSlug) => {
+                        const results = [];
+                        const seenBoxes = new Set();
+                        const mainLow = (mainSlug || '').toLowerCase();
+                        const allEls = Array.from(document.querySelectorAll('div, span, p, button'));
 
-                    for (const el of allEls) {
-                        const txt = (el.textContent || '').trim().toLowerCase();
-                        if (txt !== 'отклонён' && txt !== 'отклонен') continue;
-                        if (el.children && el.children.length > 2) continue;
+                        for (const el of allEls) {
+                            const txt = (el.textContent || '').trim().toLowerCase();
+                            if (txt !== 'отклонён' && txt !== 'отклонен') continue;
+                            if (el.children && el.children.length > 2) continue;
 
-                        const bannerRect = el.getBoundingClientRect();
-                        if (!bannerRect || bannerRect.height === 0) continue;
-                        const bannerY = bannerRect.top;
+                            const bannerRect = el.getBoundingClientRect();
+                            if (!bannerRect || bannerRect.height === 0) continue;
+                            const bannerY = bannerRect.top;
 
-                        let box = el.parentElement;
-                        for (let step = 0; step < 9 && box && box !== document.body; step++) {
-                            const uLinks = Array.from(box.querySelectorAll('a[href*="/users/"]'));
-                            const slugsSet = new Set();
-                            for (const a of uLinks) {
-                                const m = (a.getAttribute('href') || '').match(/\/users\/([^/?#]+)/i);
-                                if (m && m[1]) slugsSet.add(m[1].trim().toLowerCase());
-                            }
-                            if (slugsSet.size >= 2 && slugsSet.size <= 4) {
-                                if (seenBoxes.has(box)) break;
-                                seenBoxes.add(box);
-
-                                const topUsers = new Set();
-                                const bottomUsers = new Set();
+                            let box = el.parentElement;
+                            for (let step = 0; step < 9 && box && box !== document.body; step++) {
+                                const uLinks = Array.from(box.querySelectorAll('a[href*="/users/"]'));
+                                const slugsSet = new Set();
                                 for (const a of uLinks) {
                                     const m = (a.getAttribute('href') || '').match(/\/users\/([^/?#]+)/i);
-                                    if (!m || !m[1]) continue;
-                                    const s = m[1].trim().toLowerCase();
-                                    const r = a.getBoundingClientRect();
-                                    if (r.top < bannerY) topUsers.add(s);
-                                    else if (r.top > bannerY) bottomUsers.add(s);
+                                    if (m && m[1]) slugsSet.add(m[1].trim().toLowerCase());
                                 }
+                                if (slugsSet.size >= 2 && slugsSet.size <= 4) {
+                                    if (seenBoxes.has(box)) break;
+                                    seenBoxes.add(box);
 
-                                // Только исходящие обмены (cesium254 сверху)
-                                if (!topUsers.has(mainLow)) break;
-                                let counterparty = '';
-                                for (const s of bottomUsers) {
-                                    if (s && s !== mainLow) { counterparty = s; break; }
-                                }
-                                if (!counterparty) break;
-
-                                const offeredSlugs = new Set();
-                                const cardLinks = Array.from(box.querySelectorAll('a[href*="/cards/"]'));
-                                for (const cl of cardLinks) {
-                                    const cr = cl.getBoundingClientRect();
-                                    if (cr.bottom <= bannerY + 6) {
-                                        const cm = (cl.getAttribute('href') || '').match(/\/cards\/([^/?#]+)/i);
-                                        if (cm && cm[1]) offeredSlugs.add(cm[1].trim().toLowerCase());
+                                    const topUsers = new Set();
+                                    const bottomUsers = new Set();
+                                    for (const a of uLinks) {
+                                        const m = (a.getAttribute('href') || '').match(/\/users\/([^/?#]+)/i);
+                                        if (!m || !m[1]) continue;
+                                        const s = m[1].trim().toLowerCase();
+                                        const r = a.getBoundingClientRect();
+                                        if (r.top < bannerY) topUsers.add(s);
+                                        else if (r.top > bannerY) bottomUsers.add(s);
                                     }
-                                }
 
-                                const offeredTexts = [];
-                                if (offeredSlugs.size === 0) {
-                                    const imgs = Array.from(box.querySelectorAll('img'));
-                                    for (const im of imgs) {
-                                        const ir = im.getBoundingClientRect();
-                                        if (ir.width < 65 || ir.height < 80 || ir.bottom > bannerY + 10) continue;
-                                        const tile = im.closest('a, button, div') || im.parentElement;
-                                        const alt = (im.getAttribute('alt') || '').trim();
-                                        const tileTxt = tile ? (tile.textContent || '').trim() : '';
-                                        const combined = (alt + ' ' + tileTxt).trim();
-                                        if (combined) offeredTexts.push(combined);
+                                    if (!topUsers.has(mainLow)) break;
+                                    let counterparty = '';
+                                    for (const s of bottomUsers) {
+                                        if (s && s !== mainLow) { counterparty = s; break; }
                                     }
-                                }
+                                    if (!counterparty) break;
 
-                                results.push({
-                                    counterparty,
-                                    offered_slugs: Array.from(offeredSlugs),
-                                    offered_texts: offeredTexts,
-                                });
-                                break;
+                                    const offeredSlugs = new Set();
+                                    const cardLinks = Array.from(box.querySelectorAll('a[href*="/cards/"]'));
+                                    for (const cl of cardLinks) {
+                                        const cr = cl.getBoundingClientRect();
+                                        if (cr.bottom <= bannerY + 6) {
+                                            const cm = (cl.getAttribute('href') || '').match(/\/cards\/([^/?#]+)/i);
+                                            if (cm && cm[1]) offeredSlugs.add(cm[1].trim().toLowerCase());
+                                        }
+                                    }
+
+                                    const offeredTexts = [];
+                                    if (offeredSlugs.size === 0) {
+                                        const imgs = Array.from(box.querySelectorAll('img'));
+                                        for (const im of imgs) {
+                                            const ir = im.getBoundingClientRect();
+                                            if (ir.width < 65 || ir.height < 80 || ir.bottom > bannerY + 10) continue;
+                                            const tile = im.closest('a, button, div') || im.parentElement;
+                                            const alt = (im.getAttribute('alt') || '').trim();
+                                            const tileTxt = tile ? (tile.textContent || '').trim() : '';
+                                            const combined = (alt + ' ' + tileTxt).trim();
+                                            if (combined) offeredTexts.push(combined);
+                                        }
+                                    }
+
+                                    results.push({
+                                        trade_id: '',
+                                        counterparty,
+                                        offered_slugs: Array.from(offeredSlugs),
+                                        offered_texts: offeredTexts,
+                                    });
+                                    break;
+                                }
+                                if (slugsSet.size > 4) break;
+                                box = box.parentElement;
                             }
-                            if (slugsSet.size > 4) break;
-                            box = box.parentElement;
                         }
-                    }
-                    return results;
-                }""",
-                MAIN_ACCOUNT_SLUG,
-            )
-
-            new_items_in_step = 0
-            for item in (cards_data or []):
-                s = str(item.get("counterparty") or "").strip().lower()
-                if not s or s == MAIN_ACCOUNT_SLUG.lower() or s in BANK_ACCOUNTS_EXCLUDE:
-                    continue
-                o_slugs = sorted(str(x).strip().lower() for x in (item.get("offered_slugs") or []) if str(x).strip())
-                o_texts = sorted(re.sub(r"\s+", " ", str(x).strip().lower())[:40] for x in (item.get("offered_texts") or []) if str(x).strip())
-                sig = f"{s}|{'+'.join(o_slugs) if o_slugs else '+'.join(o_texts)}"
-                if sig in processed_sigs_this_run:
-                    continue
-                processed_sigs_this_run.add(sig)
-                new_items_in_step += 1
-
-                # Точка остановки №1: этот конкретный отказ уже был проверен в прошлом запуске -> ниже всё уже проверено
-                if sig in prev_declined_seen:
-                    stop_reason = f"already_seen:{s}"
-                    stopped = True
-                    break
-
-                verdict = _is_real_decline_against_inventory(
-                    item.get("offered_slugs") or [],
-                    item.get("offered_texts") or [],
-                    inv_slugs,
-                    inv_names,
+                        return results;
+                    }""",
+                    MAIN_ACCOUNT_SLUG,
                 )
-                # Точка остановки №2: первая карточка, которой уже нет в инвентаре (авто-отмена) -> не берём в базу и выходим
-                if verdict is False:
-                    stop_reason = f"missing_card_stop:{s}"
-                    stopped = True
-                    break
-                if verdict is True:
-                    declined_map[s] = now_ts
-                    declined_seen[sig] = now_ts
-                    added += 1
-                    for tk in [k for k, v in list(targets_map.items()) if str((v or {}).get("user_slug") or "").strip().lower() == s]:
-                        targets_map.pop(tk, None)
+                if dom_items:
+                    items_batch = dom_items
+                    source_used = "dom"
 
-            if stopped or (scroll_step > 0 and new_items_in_step == 0):
+            res = _process_declined_trade_items(
+                items_batch, db, inv_slugs, inv_names, prev_declined_seen, processed_sigs, first_run_limit=10
+            )
+            total_checked += res["checked"]
+            total_added += res["added"]
+            total_skipped += res["skipped_missing"]
+            if res["stop_reason"]:
+                stop_reason = res["stop_reason"]
                 break
+            if scroll_step > 0 and res["checked"] == 0:
+                stop_reason = "no_more_items"
+                break
+
             try:
-                await page.evaluate("() => window.scrollBy(0, 1300)")
-                await asyncio.sleep(1.0)
+                await page.evaluate("() => window.scrollBy(0, 1400)")
+                await asyncio.sleep(1.2)
             except Exception:
                 break
 
-        if added > 0 or stop_reason != "end_of_list":
-            log_debug(
-                f"[DECLINED SYNC] Новых реальных отказов: +{added} (стоп: {stop_reason}, всего в 30-дн. списке: {len(declined_map)})"
-            )
+        log_debug(
+            f"[DECLINED SYNC] mode={mode_tag} src={source_used} checked={total_checked} "
+            f"added=+{total_added} skipped_auto={total_skipped} stop={stop_reason} "
+            f"(30д-список: {len(db.get('declined_users', {}))}, seen: {len(db.get('declined_seen', {}))})"
+        )
+        return total_checked > 0 or total_added > 0
     except Exception as e:
         log_debug(f"[DECLINED SYNC WARN] {e}")
-    return added
+        return False
 
 async def check_owner_profile_and_card(page: Page, owner_slug: str, card_slug: str, db: dict[str, Any]) -> tuple[bool, Optional[dict[str, str]]]:
     low_slug = owner_slug.strip().lower()
@@ -2205,15 +2333,6 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             page = await ctx.new_page()
             try:
                 my_data = await inspect_main_account(page)
-                if my_data and not my_data.get("self_banned") and ":" in SENKURO_TRADE_CHECK_RAW:
-                    ctx_chk = await browser.new_context(proxy=p_cfg)
-                    page_chk = await ctx_chk.new_page()
-                    try:
-                        _db_decl = load_trade_db()
-                        if await sync_declined_users_from_public_trades(page_chk, ctx_chk, _db_decl, my_data.get("cards") or []) > 0:
-                            save_trade_db(_db_decl)
-                    finally:
-                        await ctx_chk.close()
             finally:
                 await ctx.close()
                 await browser.close()
@@ -2547,7 +2666,38 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
     if not hit_rate_limit:
         st["rate_limit_until"] = 0
     save_auto_state(st)
-    if sent_count > 0 or scanned_any:
+
+    # 6. Проверка вкладки «Отклонённые» ПОСЛЕ отправки волны (бесплатный Opera VPN, 0 байт UA-прокси)
+    declined_updated = False
+    if not STOP_FLAG:
+        if ":" not in SENKURO_TRADE_CHECK_RAW:
+            log_debug("[DECLINED SYNC] Секрет SENKURO_TRADE_CHECK не задан — пропускаю проверку отклонённых.")
+        else:
+            decl_pool = LightweightProxyPool()
+            try:
+                d_proxies = await asyncio.to_thread(decl_pool.start_pool, 1)
+                d_cfg = {"server": d_proxies[0]} if d_proxies else None
+                async with async_playwright() as pw_d:
+                    b_d = await launch_browser(pw_d)
+                    ctx_d = await b_d.new_context(proxy=d_cfg)
+                    page_d = await ctx_d.new_page()
+                    try:
+                        _db_decl = load_trade_db()
+                        _decl_res = await sync_declined_users_from_public_trades(
+                            page_d, ctx_d, _db_decl, my_data.get("cards") or []
+                        )
+                        if _decl_res:
+                            save_trade_db(_db_decl)
+                            declined_updated = True
+                    finally:
+                        await ctx_d.close()
+                        await b_d.close()
+            except Exception as e_d:
+                log_debug(f"[DECLINED SYNC ERR] {e_d}")
+            finally:
+                decl_pool.stop_all()
+
+    if sent_count > 0 or scanned_any or declined_updated:
         await asyncio.to_thread(sync_state_to_github_branch, True)
 
     if manual_trigger:
@@ -2985,7 +3135,7 @@ async def poller_loop(q: asyncio.Queue, deadline: float) -> None:
         if init_u:
             offset = int(init_u[-1]["update_id"]) + 1
             write_tg_offset(offset)
-    log_debug(f"[DAEMON READY] Senkuro Auto-Trade {APP_VERSION_TAG} запущен (UA_PROXY={'OK' if UKRAINE_PROXY_RAW else 'NO'}, TOKEN={'OK' if SENKURO_MAIN_TOKEN else 'NO'}).")
+    log_debug(f"[DAEMON READY] Senkuro Auto-Trade {APP_VERSION_TAG} запущен (UA_PROXY={'OK' if UKRAINE_PROXY_RAW else 'NO'}, TOKEN={'OK' if SENKURO_MAIN_TOKEN else 'NO'}, TRADE_CHECK={'OK' if ':' in SENKURO_TRADE_CHECK_RAW else 'NO'}).")
     if os.environ.get("GH_EVENT_NAME") in ("push", "workflow_dispatch") and os.environ.get("IS_CONTINUATION_JOB") != "true":
         send_tg_message(
             f"🟢 <b>Senkuro Auto-Trade {APP_VERSION_TAG} запущен (24/7 эстафета)!</b>\n"
