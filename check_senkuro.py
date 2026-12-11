@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v88.0"
+APP_VERSION_TAG = "v89.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -551,7 +551,6 @@ def _is_user_blocked(owner_slug: Optional[str], db: dict[str, Any]) -> bool:
 def save_trade_db(db: dict[str, Any]) -> None:
     try:
         now = time.time()
-        db["targets"] = {k: v for k, v in db.get("targets", {}).items() if now - float(v.get("verified_at") or 0) < TARGET_TTL_SECONDS}
         db["scanned_cards"] = {k: ts for k, ts in db.get("scanned_cards", {}).items() if now - float(ts or 0) < TARGET_TTL_SECONDS}
         db["sent_trades"] = {k: ts for k, ts in db.get("sent_trades", {}).items() if now - float(ts or 0) < 48 * 3600}
         db["sent_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("sent_users", {}).items() if now - float(ts or 0) < SENT_USER_COOLDOWN_SEC}
@@ -562,6 +561,15 @@ def save_trade_db(db: dict[str, Any]) -> None:
         mbl = db.setdefault("manual_blacklist", {})
         for dk, dv in DEFAULT_MANUAL_BLACKLIST.items():
             mbl.setdefault(dk, dict(dv))
+        # Чистим targets от протухших, уже отправленных и заблокированных (гильдии/баны/отказы/14д-кулдаун)
+        sent_tr = db.get("sent_trades", {})
+        db["targets"] = {
+            k: v for k, v in db.get("targets", {}).items()
+            if isinstance(v, dict)
+            and now - float(v.get("verified_at") or 0) < TARGET_TTL_SECONDS
+            and k not in sent_tr
+            and not _is_user_blocked(v.get("user_slug"), db)
+        }
         TRADE_DB_FILE.write_text(json.dumps(db, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         log_debug(f"[DB SAVE WARN] {e}")
@@ -1118,6 +1126,31 @@ def _is_real_decline_against_inventory(
     return None
 
 
+async def _is_guest_page(page: Page) -> bool:
+    """Возвращает True, если на странице Senkuro пользователь НЕ авторизован (гость)."""
+    try:
+        if "/login" in (page.url or "").lower():
+            return True
+        return bool(await page.evaluate(
+            """() => {
+                // Ищем явную кнопку/ссылку «Войти» в шапке или на странице
+                const els = Array.from(document.querySelectorAll('header a, header button, nav a, nav button, a[href*="/login"], button'));
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width === 0 || r.height === 0) continue;
+                    const t = (el.textContent || '').trim().toLowerCase();
+                    const href = (el.getAttribute('href') || '').toLowerCase();
+                    if (t === 'войти' || t === 'вход' || t === 'sign in' || t === 'log in' || href.includes('/login')) {
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        ))
+    except Exception:
+        return True
+
+
 async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
     """Авторизуется под техническим аккаунтом из секрета SENKURO_TRADE_CHECK (email:password) через бесплатный VPN."""
     if ":" not in SENKURO_TRADE_CHECK_RAW:
@@ -1151,7 +1184,13 @@ async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
             await btn_loc.click()
         else:
             await pass_loc.press("Enter")
-        await asyncio.sleep(random.uniform(3.2, 4.2))
+        await asyncio.sleep(random.uniform(3.5, 4.8))
+
+        still_on_login = "/login" in (page.url or "").lower()
+        has_login_btn = await _is_guest_page(page)
+        if still_on_login or has_login_btn:
+            log_debug(f"[DECLINED SYNC LOGIN WARN] После отправки формы вход не подтверждён (url={page.url}, guest={has_login_btn}).")
+            return False
 
         cookies = await ctx.cookies()
         if cookies:
@@ -1159,7 +1198,7 @@ async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
                 TRADE_CHECK_COOKIES_FILE.write_text(json.dumps(cookies, ensure_ascii=False), encoding="utf-8")
             except Exception:
                 pass
-        log_debug("[DECLINED SYNC] Технический аккаунт SENKURO_TRADE_CHECK авторизован.")
+        log_debug(f"[DECLINED SYNC] Технический аккаунт SENKURO_TRADE_CHECK авторизован (cookies={len(cookies)}).")
         return True
     except Exception as e:
         log_debug(f"[DECLINED SYNC LOGIN WARN] {e}")
@@ -1353,7 +1392,7 @@ async def sync_declined_users_from_public_trades(
 
         trades_url = f"https://senkuro.com/users/{MAIN_ACCOUNT_SLUG}/card-trades"
         await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(random.uniform(2.0, 2.6))
+        await asyncio.sleep(random.uniform(2.0, 2.8))
 
         async def _click_declined_tab() -> bool:
             return bool(await page.evaluate(
@@ -1370,20 +1409,22 @@ async def sync_declined_users_from_public_trades(
                 }"""
             ))
 
-        clicked_tab = await _click_declined_tab()
-        if not clicked_tab:
+        # Всегда проверяем реальную авторизацию (кнопка «Войти» в шапке), т.к. вкладка «Отклонённые» видна и гостям!
+        if await _is_guest_page(page):
             if not await _login_trade_check_account(page, ctx):
                 log_debug(f"[DECLINED SYNC] Не удалось войти под SENKURO_TRADE_CHECK (url={page.url}).")
                 return False
             gql_captured.clear()
             await page.goto(trades_url, wait_until="domcontentloaded", timeout=25000)
-            await asyncio.sleep(random.uniform(2.0, 2.6))
-            clicked_tab = await _click_declined_tab()
-            if not clicked_tab:
-                log_debug(f"[DECLINED SYNC WARN] Вкладка «Отклонённые» не найдена даже после входа (url={page.url}).")
-                return False
+            await asyncio.sleep(random.uniform(2.2, 3.0))
+
+        # Очищаем GraphQL-буфер ДО клика по «Отклонённые», чтобы не потерять ответ сайта на сам клик!
         gql_captured.clear()
-        await asyncio.sleep(random.uniform(2.0, 2.6))
+        clicked_tab = await _click_declined_tab()
+        if not clicked_tab:
+            log_debug(f"[DECLINED SYNC WARN] Вкладка «Отклонённые» не найдена после входа (url={page.url}).")
+            return False
+        await asyncio.sleep(random.uniform(2.6, 3.5))
 
         prev_declined_seen: set[str] = set(db.get("declined_seen", {}).keys())
         processed_sigs: set[str] = set()
@@ -1505,10 +1546,17 @@ async def sync_declined_users_from_public_trades(
             except Exception:
                 break
 
+        diag_extra = ""
+        if total_checked == 0:
+            try:
+                guest_now = await _is_guest_page(page)
+                diag_extra = f" [diag: guest={guest_now}, url={page.url}]"
+            except Exception:
+                pass
         log_debug(
             f"[DECLINED SYNC] mode={mode_tag} src={source_used} checked={total_checked} "
             f"added=+{total_added} skipped_auto={total_skipped} stop={stop_reason} "
-            f"(30д-список: {len(db.get('declined_users', {}))}, seen: {len(db.get('declined_seen', {}))})"
+            f"(30д-список: {len(db.get('declined_users', {}))}, seen: {len(db.get('declined_seen', {}))}){diag_extra}"
         )
         return total_checked > 0 or total_added > 0
     except Exception as e:
@@ -1630,7 +1678,7 @@ async def scan_cards_batch_into_db(
     now = time.time()
     ranks_set = {r.upper() for r in target_ranks if r.upper() in SEARCHABLE_RANKS} or set(SEARCHABLE_RANKS)
 
-    def _collect_candidates(relaxed: bool = False) -> list[tuple[str, dict[str, Any], float]]:
+    def _collect_candidates(mode: str = "normal") -> list[tuple[str, dict[str, Any], float]]:
         out = []
         for c_slug, c_info in SENKUTOOLS_DB.items():
             if not isinstance(c_info, dict):
@@ -1641,18 +1689,28 @@ async def scan_cards_batch_into_db(
             net_p = round(float(c_info.get("price") or 0) * BANK_COMMISSION_MULT, 2)
             if net_p < min_net or net_p > max_net:
                 continue
-            cd_sec = (2 * 3600) if relaxed else (8 * 3600 if net_p >= 2.60 else 18 * 3600)
-            if now - float(db["scanned_cards"].get(c_slug) or 0) < cd_sec:
-                continue
+            if mode == "normal":
+                cd_sec = (3 * 3600) if net_p >= 2.00 else (8 * 3600)
+                if now - float(db["scanned_cards"].get(c_slug) or 0) < cd_sec:
+                    continue
+            elif mode == "relaxed":
+                cd_sec = 45 * 60
+                if now - float(db["scanned_cards"].get(c_slug) or 0) < cd_sec:
+                    continue
+            # mode == "oldest": берём все подходящие карты и отсортируем от самых давно сканированных
             out.append((c_slug, c_info, net_p))
         return out
 
-    candidates = _collect_candidates(relaxed=False)
+    candidates = _collect_candidates(mode="normal")
     if len(candidates) < 4:
-        candidates = _collect_candidates(relaxed=True)
-
-    random.shuffle(candidates)
-    candidates.sort(key=lambda x: (x[2] + random.uniform(-0.15, 0.15)), reverse=True)
+        candidates = _collect_candidates(mode="relaxed")
+    if len(candidates) < 4:
+        candidates = _collect_candidates(mode="oldest")
+        # Сортируем так, чтобы сначала шли карты, которые сканировались раньше всех (владельцы на них успели обновиться)
+        candidates.sort(key=lambda x: (float(db["scanned_cards"].get(x[0]) or 0), -x[2]))
+    else:
+        random.shuffle(candidates)
+        candidates.sort(key=lambda x: (x[2] + random.uniform(-0.15, 0.15)), reverse=True)
     batch = candidates[:max_cards_to_scan]
     stats = {"cards_scanned": 0, "owners_checked": 0, "new_targets": 0}
     if not batch:
@@ -1690,7 +1748,7 @@ async def scan_cards_batch_into_db(
                                         out.push(m[1]);
                                     }
                                 });
-                                return out.slice(0, 12);
+                                return out.slice(0, 20);
                             }"""
                         )
                     except Exception:
@@ -2413,7 +2471,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
             log_debug(f"[SCAN NEED] {bp['desc']} ({bp['min_net']:.2f}–{bp['max_net']:.2f}): в базе {cnt_ok}/{effective_cap}, досканирую...")
             await scan_cards_batch_into_db(
                 [bp["rank"]],
-                max_cards_to_scan=16,
+                max_cards_to_scan=24,
                 stop_when_found=effective_cap - cnt_ok,
                 min_net=bp["min_net"],
                 max_net=bp["max_net"],
@@ -2495,7 +2553,10 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                 recent_ts.append(now_sent)
                 db["sent_trades"][t_key] = now_sent
                 u_slug = t_obj["user_slug"]
-                db.setdefault("sent_users", {})[str(u_slug).strip().lower()] = now_sent
+                u_low_sent = str(u_slug).strip().lower()
+                db.setdefault("sent_users", {})[u_low_sent] = now_sent
+                for _tk in [k for k, v in list(db.get("targets", {}).items()) if str((v or {}).get("user_slug") or "").strip().lower() == u_low_sent]:
+                    db["targets"].pop(_tk, None)
                 u_link = f"<a href='https://senkuro.com/users/{u_slug}'>{u_slug}</a>"
                 net_p = float(t_obj.get("net_price") or 0)
                 est_prof = net_p - bp["cost"]
@@ -2619,7 +2680,10 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                     recent_ts.append(now_sent2)
                     db["sent_trades"][t_key] = now_sent2
                     u_slug = t_obj["user_slug"]
-                    db.setdefault("sent_users", {})[str(u_slug).strip().lower()] = now_sent2
+                    u_low_sent = str(u_slug).strip().lower()
+                db.setdefault("sent_users", {})[u_low_sent] = now_sent2
+                for _tk in [k for k, v in list(db.get("targets", {}).items()) if str((v or {}).get("user_slug") or "").strip().lower() == u_low_sent]:
+                    db["targets"].pop(_tk, None)
                     u_link = f"<a href='https://senkuro.com/users/{u_slug}'>{u_slug}</a>"
                     net_p = float(t_obj.get("net_price") or 0)
                     est_prof = net_p - bp2["cost"]
@@ -2958,7 +3022,72 @@ async def run_find_trades_for_my_ranks() -> None:
 # 9. ФОНОВЫЙ ПЛАНИРОВЩИК (МОНИТОРИНГ 20 МИН + ВОЛНЫ 09:00–18:00 KYIV) + POLLER
 # ==============================================================================
 
+_LAST_BG_PRESCAN_TS: float = 0.0
+BG_PRESCAN_INTERVAL_SEC = 18 * 60
+
+
+async def run_background_prescan() -> None:
+    """
+    Тихий фоновый доскан в паузах между волнами (0 байт UA-прокси, только бесплатный Opera VPN).
+    Поддерживает запас свежих целей по всем рангам (приоритет S -> A -> B -> C -> D),
+    чтобы к следующей волне или при появлении новой карты в инвентаре цели уже были готовы в базе.
+    """
+    await asyncio.to_thread(ensure_senkutools_db, False)
+    db = load_trade_db()
+    now = time.time()
+
+    # Минимальный запас свежих целей по каждому рангу (сверху вниз по приоритету)
+    rank_quotas = [
+        ("S", 2.00, 999.0, 6, 18),
+        ("A", 1.50, 999.0, 5, 14),
+        ("B", 1.20, 999.0, 5, 12),
+        ("C", 0.60, 999.0, 5, 10),
+        ("D", 0.40, 999.0, 5, 10),
+    ]
+
+    def _count_fresh_for(rank_code: str, min_p: float) -> int:
+        sent_tr = db.get("sent_trades", {})
+        return sum(
+            1 for k, t in db.get("targets", {}).items()
+            if isinstance(t, dict)
+            and t.get("rank") == rank_code
+            and float(t.get("net_price") or 0) >= min_p
+            and t.get("user_id")
+            and t.get("card_id")
+            and k not in sent_tr
+            and now - float(t.get("verified_at") or 0) < TARGET_TTL_SECONDS
+            and not _is_user_blocked(t.get("user_slug"), db)
+        )
+
+    ranks_worked = 0
+    for r_code, min_p, max_p, target_min, max_cards in rank_quotas:
+        if STOP_FLAG or ranks_worked >= 2:
+            break
+        have = _count_fresh_for(r_code, min_p)
+        if have >= target_min:
+            continue
+        need = target_min - have
+        log_debug(f"[BG PRESCAN] Ранг {r_code} (>={min_p:.2f}): в базе {have}/{target_min}, добираю в фоне...")
+        st_scan = await scan_cards_batch_into_db(
+            [r_code],
+            max_cards_to_scan=max_cards,
+            stop_when_found=need,
+            min_net=min_p,
+            max_net=max_p,
+        )
+        log_debug(
+            f"[BG PRESCAN OK] Ранг {r_code}: проверено карт={st_scan['cards_scanned']}, "
+            f"владельцев={st_scan['owners_checked']}, новых целей=+{st_scan['new_targets']}"
+        )
+        db = load_trade_db()
+        ranks_worked += 1
+
+    if ranks_worked > 0:
+        await asyncio.to_thread(sync_state_to_github_branch, False)
+
+
 async def background_scheduler_loop(q: asyncio.Queue, deadline: float) -> None:
+    global _LAST_BG_PRESCAN_TS
     while time.time() < deadline:
         await asyncio.sleep(60.0)
         if STOP_FLAG:
@@ -2969,21 +3098,35 @@ async def background_scheduler_loop(q: asyncio.Queue, deadline: float) -> None:
         # Адаптивный безостановочный планировщик (09:00–18:00 по Киеву):
         # Не ждёт лишний час после волны — запускает новую волну сразу, как освобождаются слоты в скользящем окне 61 мин
         # (или через 10 мин после ответа лимита от сайта).
+        wave_queued = False
         if SENKURO_MAIN_TOKEN and UKRAINE_PROXY_RAW and is_working_hours_kyiv():
+            can_wave = True
             if st.get("self_banned") and (now - float(st.get("self_banned_ts") or 0)) < 2 * 3600:
-                continue
+                can_wave = False
             if now < float(st.get("rate_limit_until") or 0) or now < float(st.get("next_wave_not_before") or 0):
-                continue
+                can_wave = False
             if now - float(st.get("last_wave_ts") or 0) < MIN_WAVE_COOLDOWN_SEC:
-                continue
-            jitter_s = int(st.get("next_wave_jitter_sec") or 0)
-            recent_ts = [float(x) for x in (st.get("recent_trade_ts") or []) if now - float(x) < (WAVE_INTERVAL_SEC + jitter_s)]
-            slots_free = MAX_TRADES_PER_WAVE - len(recent_ts)
-            if slots_free >= 1:
-                if "auto_wave" not in QUEUED_KEYS and ACTIVE_JOB_NAME != "auto_wave":
-                    QUEUED_KEYS.add("auto_wave")
-                    await q.put(("auto_wave", ""))
-                continue
+                can_wave = False
+            if can_wave:
+                jitter_s = int(st.get("next_wave_jitter_sec") or 0)
+                recent_ts = [float(x) for x in (st.get("recent_trade_ts") or []) if now - float(x) < (WAVE_INTERVAL_SEC + jitter_s)]
+                slots_free = MAX_TRADES_PER_WAVE - len(recent_ts)
+                if slots_free >= 1:
+                    if "auto_wave" not in QUEUED_KEYS and ACTIVE_JOB_NAME != "auto_wave":
+                        QUEUED_KEYS.add("auto_wave")
+                        await q.put(("auto_wave", ""))
+                        wave_queued = True
+
+            # Пока ждём следующую волну — раз в 18 мин тихо пополняем базу свежих целей (S -> A -> B -> C -> D)
+            if (
+                not wave_queued
+                and not ACTIVE_JOB_NAME
+                and not QUEUED_KEYS
+                and (now - _LAST_BG_PRESCAN_TS) >= BG_PRESCAN_INTERVAL_SEC
+            ):
+                _LAST_BG_PRESCAN_TS = now
+                QUEUED_KEYS.add("bg_prescan")
+                await q.put(("bg_prescan", ""))
 
         # Автосохранение базы каждые 20 минут в ветку bot-state (защита от потери базы при перезапусках/обновлениях)
         await asyncio.to_thread(sync_state_to_github_branch, False)
@@ -3062,7 +3205,9 @@ async def execute_action(act: str, param: str = "") -> None:
         await send_profitable_card_to_bank(param)
     elif act == "refill_db_silent":
         await asyncio.to_thread(ensure_senkutools_db, True)
-        await scan_cards_batch_into_db(list(SEARCHABLE_RANKS), max_cards_to_scan=12, stop_when_found=10)
+        await run_background_prescan()
+    elif act == "bg_prescan":
+        await run_background_prescan()
     elif act == "log":
         await asyncio.to_thread(send_debug_log)
 
