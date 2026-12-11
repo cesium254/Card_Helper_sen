@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v89.0"
+APP_VERSION_TAG = "v90.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -1152,7 +1152,7 @@ async def _is_guest_page(page: Page) -> bool:
 
 
 async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
-    """Авторизуется под техническим аккаунтом из секрета SENKURO_TRADE_CHECK (email:password) через бесплатный VPN."""
+    """Авторизуется под техническим аккаунтом SENKURO_TRADE_CHECK через реальную кнопку «Войти» на сайте (бесплатный VPN)."""
     if ":" not in SENKURO_TRADE_CHECK_RAW:
         return False
     email_val, pass_val = SENKURO_TRADE_CHECK_RAW.split(":", 1)
@@ -1160,35 +1160,86 @@ async def _login_trade_check_account(page: Page, ctx: BrowserContext) -> bool:
     if not email_val or not pass_val:
         return False
     try:
-        await page.goto("https://senkuro.com/login", wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(random.uniform(1.8, 2.6))
+        # 1. Если мы ещё не на senkuro.com — открываем главную
+        if "senkuro.com" not in (page.url or "").lower():
+            await page.goto("https://senkuro.com/", wait_until="domcontentloaded", timeout=25000)
+            await asyncio.sleep(random.uniform(2.0, 2.8))
 
+        # 2. Кликаем реальную кнопку/ссылку «Войти» в шапке (Senkuro открывает модалку или реальный auth-роут)
+        clicked_login = bool(await page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('header a, header button, nav a, nav button, a, button'));
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width === 0 || r.height === 0) continue;
+                    const t = (el.textContent || '').trim().toLowerCase();
+                    if (t === 'войти' || t === 'вход' || t === 'sign in' || t === 'log in') {
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        ))
+        await asyncio.sleep(random.uniform(2.2, 3.0))
+
+        # 3. Если поля пароля ещё не видны (например, открылся экран выбора способа входа) — ищем вкладку/кнопку почты
+        pass_loc = page.locator('input[type="password"]:visible').first
+        if await pass_loc.count() == 0:
+            await page.evaluate(
+                """() => {
+                    const els = Array.from(document.querySelectorAll('button, a, div[role="tab"], span'));
+                    for (const el of els) {
+                        const r = el.getBoundingClientRect();
+                        if (!r || r.width === 0 || r.height === 0) continue;
+                        const t = (el.textContent || '').trim().toLowerCase();
+                        if (t.includes('почт') || t.includes('email') || t.includes('логин') || t === 'войти по почте') {
+                            el.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            await asyncio.sleep(random.uniform(1.5, 2.2))
+
+        try:
+            await page.wait_for_selector('input[type="password"]', timeout=6000)
+        except Exception:
+            pass
+
+        pass_loc = page.locator('input[type="password"]').first
         email_loc = page.locator(
             'input[type="email"], input[name="email"], input[name="login"], input[name="username"], '
             'input[placeholder*="почт" i], input[placeholder*="email" i], input[placeholder*="логин" i]'
         ).first
         if await email_loc.count() == 0:
-            email_loc = page.locator('input[type="text"]').first
-        pass_loc = page.locator('input[type="password"]').first
+            email_loc = page.locator('form input[type="text"], div[role="dialog"] input[type="text"], input[type="text"]').first
+
         if await email_loc.count() == 0 or await pass_loc.count() == 0:
-            log_debug("[DECLINED SYNC WARN] Не найдены поля логина/пароля на /login.")
+            diag = await page.evaluate(
+                """() => {
+                    const ins = Array.from(document.querySelectorAll('input')).map(i => (i.type||'')+':'+(i.name||i.placeholder||'')).slice(0, 6);
+                    return {url: location.href, inputs: ins};
+                }"""
+            )
+            log_debug(f"[DECLINED SYNC WARN] Не найдены поля входа (clicked={clicked_login}, diag={diag}).")
             return False
 
         await email_loc.fill(email_val)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.35)
         await pass_loc.fill(pass_val)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.35)
 
-        btn_loc = page.locator('button[type="submit"], button:has-text("Войти"), button:has-text("Вход")').first
-        if await btn_loc.count() > 0:
-            await btn_loc.click()
+        submit_loc = page.locator('form button[type="submit"], div[role="dialog"] button[type="submit"], button[type="submit"]').first
+        if await submit_loc.count() > 0:
+            await submit_loc.click()
         else:
             await pass_loc.press("Enter")
-        await asyncio.sleep(random.uniform(3.5, 4.8))
+        await asyncio.sleep(random.uniform(3.8, 5.0))
 
-        still_on_login = "/login" in (page.url or "").lower()
         has_login_btn = await _is_guest_page(page)
-        if still_on_login or has_login_btn:
+        if has_login_btn:
             log_debug(f"[DECLINED SYNC LOGIN WARN] После отправки формы вход не подтверждён (url={page.url}, guest={has_login_btn}).")
             return False
 
@@ -1706,13 +1757,13 @@ async def scan_cards_batch_into_db(
         candidates = _collect_candidates(mode="relaxed")
     if len(candidates) < 4:
         candidates = _collect_candidates(mode="oldest")
-        # Сортируем так, чтобы сначала шли карты, которые сканировались раньше всех (владельцы на них успели обновиться)
-        candidates.sort(key=lambda x: (float(db["scanned_cards"].get(x[0]) or 0), -x[2]))
-    else:
-        random.shuffle(candidates)
-        candidates.sort(key=lambda x: (x[2] + random.uniform(-0.15, 0.15)), reverse=True)
+
+    # Равномерный обход всех карт диапазона: сначала НИКОГДА не сканированные (ts=0) в случайном порядке,
+    # затем самые давно проверенные — чтобы не топтаться на одних и тех же верхних картах!
+    random.shuffle(candidates)
+    candidates.sort(key=lambda x: float(db["scanned_cards"].get(x[0]) or 0))
     batch = candidates[:max_cards_to_scan]
-    stats = {"cards_scanned": 0, "owners_checked": 0, "new_targets": 0}
+    stats = {"cards_scanned": 0, "owners_seen": 0, "skipped_blocked": 0, "owners_checked": 0, "new_targets": 0}
     if not batch:
         return stats
 
@@ -1757,8 +1808,10 @@ async def scan_cards_batch_into_db(
                     for o_slug in (owner_slugs or []):
                         if STOP_FLAG or stats["new_targets"] >= stop_when_found:
                             break
+                        stats["owners_seen"] += 1
                         key = f"{o_slug.lower()}|{c_slug.lower()}"
                         if key in db["targets"] or _is_user_blocked(o_slug, db):
+                            stats["skipped_blocked"] += 1
                             continue
                         stats["owners_checked"] += 1
                         ok, ids_obj = await check_owner_profile_and_card(pg, o_slug, c_slug, db)
@@ -1788,6 +1841,12 @@ async def scan_cards_batch_into_db(
     finally:
         proxy_pool.stop_all()
         save_trade_db(db)
+    ranks_lbl = "/".join(sorted(ranks_set))
+    log_debug(
+        f"[SCAN DONE] {ranks_lbl} ({min_net:.2f}–{max_net:.2f}): карт={stats['cards_scanned']}/{len(candidates)}, "
+        f"владельцев={stats['owners_seen']}, в_блоке={stats['skipped_blocked']}, "
+        f"проверено={stats['owners_checked']}, найдено=+{stats['new_targets']}"
+    )
     return stats
 
 
@@ -2256,11 +2315,11 @@ def _build_profitable_combo_blueprints(
                 "base_score": rw * 1.42 * fresh_bonus,
             })
 
-        # Комбинация 2: 1×R + 1×(R-1) для диапазона 2.00–2.99 (не занижаем ставки на 3.20–3.60!)
+        # Комбинация 2: 1×R + 1×(R-1) строго для диапазона 2.00–2.59 (выше 2.59 идёт 2×R!)
         if p_low1:
             offer = [primary_card, p_low1[0]]
             avg_u = sum(usage_today.get(str(u.get("cardId") or ""), 0) for u in offer) / 2.0
-            fresh_bonus = 2.20 if avg_u == 0 else (1.0 / (1.0 + 0.45 * avg_u))
+            fresh_bonus = 2.25 if avg_u == 0 else (1.0 / (1.0 + 0.45 * avg_u))
             blueprints.append({
                 "rank": rank,
                 "kind": "1+low1",
@@ -2268,36 +2327,16 @@ def _build_profitable_combo_blueprints(
                 "offer": offer,
                 "cost": 1.67,
                 "min_net": 2.00,
-                "max_net": 2.99,
+                "max_net": 2.59,
                 "round_num": int(avg_u) + 1,
-                "base_score": rw * 1.35 * fresh_bonus,
+                "base_score": rw * 1.50 * fresh_bonus,
             })
 
-        # Комбинация 3: 2×R для 2.60–3.19 (если есть R-1 для >=3.20) или >=2.60 (если R-1 нет)
-        if len(p_same) >= 2 and not block_2x_split:
-            max_2x = 3.19 if p_low1 else 999.0
-            num_pairs = min(3, len(p_same) // 2)
-            for idx_p in range(num_pairs):
-                offer = [p_same[idx_p * 2], p_same[idx_p * 2 + 1]]
-                avg_u = sum(usage_today.get(str(u.get("cardId") or ""), 0) for u in offer) / 2.0
-                fresh_bonus = 2.00 if avg_u == 0 else (1.0 / (1.0 + 0.45 * avg_u))
-                blueprints.append({
-                    "rank": rank,
-                    "kind": "2xsame",
-                    "desc": f"2×{rank}",
-                    "offer": offer,
-                    "cost": 2.50,
-                    "min_net": 2.60,
-                    "max_net": max_2x,
-                    "round_num": int(avg_u) + 1,
-                    "base_score": rw * 1.15 * fresh_bonus,
-                })
-
-        # Комбинация 4: 1×R + 2×(R-2) (3 карты за 1, себестоимость 1.53, цели 1.80–2.59)
+        # Комбинация 3: 1×R + 2×(R-2) (3 карты за 1, себестоимость 1.53, цели 1.80–2.59 — профит +0.27..+1.06 выше, чем 2×R!)
         if len(p_low2) >= 2:
             offer = [primary_card, p_low2[0], p_low2[1]]
             avg_u = sum(usage_today.get(str(u.get("cardId") or ""), 0) for u in offer) / 3.0
-            fresh_bonus = 1.95 if avg_u == 0 else (1.0 / (1.0 + 0.45 * avg_u))
+            fresh_bonus = 2.05 if avg_u == 0 else (1.0 / (1.0 + 0.45 * avg_u))
             blueprints.append({
                 "rank": rank,
                 "kind": "1+2low2",
@@ -2307,8 +2346,29 @@ def _build_profitable_combo_blueprints(
                 "min_net": 1.80,
                 "max_net": 2.59,
                 "round_num": int(avg_u) + 1,
-                "base_score": rw * 1.08 * fresh_bonus,
+                "base_score": rw * 1.30 * fresh_bonus,
             })
+
+        # Комбинация 4: 2×R для 2.60–3.19 (если есть R-1 для >=3.20) или >=2.60 (если R-1 нет);
+        # приоритет ниже, т.к. средний профит (+0.10) скромнее связок с младшим рангом
+        if len(p_same) >= 2 and not block_2x_split:
+            max_2x = 3.19 if p_low1 else 999.0
+            num_pairs = min(3, len(p_same) // 2)
+            for idx_p in range(num_pairs):
+                offer = [p_same[idx_p * 2], p_same[idx_p * 2 + 1]]
+                avg_u = sum(usage_today.get(str(u.get("cardId") or ""), 0) for u in offer) / 2.0
+                fresh_bonus = 1.90 if avg_u == 0 else (1.0 / (1.0 + 0.45 * avg_u))
+                blueprints.append({
+                    "rank": rank,
+                    "kind": "2xsame",
+                    "desc": f"2×{rank}",
+                    "offer": offer,
+                    "cost": 2.50,
+                    "min_net": 2.60,
+                    "max_net": max_2x,
+                    "round_num": int(avg_u) + 1,
+                    "base_score": rw * 0.85 * fresh_bonus,
+                })
 
     blueprints.sort(key=lambda b: b["base_score"], reverse=True)
     return blueprints
