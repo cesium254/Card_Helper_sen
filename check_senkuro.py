@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Senkuro Smart Auto-Trade & Bank Assistant v88.0
+Senkuro Smart Auto-Trade & Bank Assistant v91.0
 -----------------------------------------------
 - Рабочее окно авто-обменов: 09:00–18:00 по Киеву (ZoneInfo("Europe/Kyiv"), авто зимнее/летнее время).
 - Ультра-экономный расход украинского резидентского прокси (< 0.5 МБ/день):
@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v90.0"
+APP_VERSION_TAG = "v91.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -81,11 +81,9 @@ DAO_BANK_SLUG = os.environ.get("SENKURO_DAO_SLUG", "tpdao").strip() or "tpdao"
 DAO_BANK_URL = f"https://senkuro.com/users/{DAO_BANK_SLUG}"
 DAO_SITE_URL = "https://trading-platform-manga.xyz"
 BANK_ACCOUNTS_EXCLUDE = {BANK_ACCOUNT_SLUG.lower(), DAO_BANK_SLUG.lower(), "inquisition"}
-SENT_USER_COOLDOWN_SEC = 14 * 86400      # 14 дней: не более 1 предложения одному игроку раз в 2 недели
-DECLINED_USER_COOLDOWN_SEC = 30 * 86400  # 30 дней: если игрок отклонил обмен, не беспокоим его месяц
-DEFAULT_MANUAL_BLACKLIST: dict[str, dict[str, Any]] = {
-    "ldsa": {"reason": "manual_init", "ts": 0.0},  # Прощальный поклон — исключён навсегда по запросу
-}
+SENT_USER_COOLDOWN_SEC = 7 * 86400       # 7 дней: не более 1 предложения одному игроку раз в неделю
+DECLINED_USER_COOLDOWN_SEC = 14 * 86400  # 14 дней: если игрок отклонил обмен, не беспокоим его 2 недели
+DEFAULT_MANUAL_BLACKLIST: dict[str, dict[str, Any]] = {}
 
 SENKURO_MAIN_TOKEN = os.environ.get("SENKURO_MAIN_TOKEN", "").strip()
 SENKURO_TRADE_CHECK_RAW = os.environ.get("SENKURO_TRADE_CHECK", "").strip()
@@ -487,10 +485,8 @@ def load_trade_db() -> dict[str, Any]:
                 for k, v in default_db.items():
                     if k not in loaded or not isinstance(loaded[k], dict):
                         loaded[k] = v
-                loaded["guild_blacklist"] = {
-                    u_k: u_v for u_k, u_v in loaded.get("guild_blacklist", {}).items()
-                    if str((u_v or {}).get("guild") or "").strip().lower() not in ("гильдии", "guilds", "guild", "")
-                }
+                # Фильтр гильдий снят в v91.0 — очищаем старый guild_blacklist автоматически
+                loaded["guild_blacklist"] = {}
                 now_ts = time.time()
                 loaded["banned_blacklist"] = {
                     u_k: u_v for u_k, u_v in loaded.get("banned_blacklist", {}).items()
@@ -517,14 +513,8 @@ def load_trade_db() -> dict[str, Any]:
                     for d_k, d_ts in loaded.get("declined_seen", {}).items()
                     if now_ts - float(d_ts or 0) < DECLINED_USER_COOLDOWN_SEC
                 }
-                mbl = {
-                    str(u_k).strip().lower(): u_v
-                    for u_k, u_v in loaded.get("manual_blacklist", {}).items()
-                    if str(u_k).strip()
-                }
-                for dk, dv in DEFAULT_MANUAL_BLACKLIST.items():
-                    mbl.setdefault(dk, dict(dv))
-                loaded["manual_blacklist"] = mbl
+                # Ручной ЧС снят в v91.0 — очищаем автоматически
+                loaded["manual_blacklist"] = {}
                 return loaded
         except Exception:
             pass
@@ -534,10 +524,6 @@ def load_trade_db() -> dict[str, Any]:
 def _is_user_blocked(owner_slug: Optional[str], db: dict[str, Any]) -> bool:
     low = str(owner_slug or "").strip().lower()
     if not low or low == MAIN_ACCOUNT_SLUG.lower() or low in BANK_ACCOUNTS_EXCLUDE:
-        return True
-    if low in db.get("manual_blacklist", {}):
-        return True
-    if low in db.get("guild_blacklist", {}):
         return True
     if low in db.get("banned_blacklist", {}):
         return True
@@ -556,11 +542,9 @@ def save_trade_db(db: dict[str, Any]) -> None:
         db["sent_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("sent_users", {}).items() if now - float(ts or 0) < SENT_USER_COOLDOWN_SEC}
         db["declined_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("declined_users", {}).items() if now - float(ts or 0) < DECLINED_USER_COOLDOWN_SEC}
         db["declined_seen"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("declined_seen", {}).items() if now - float(ts or 0) < DECLINED_USER_COOLDOWN_SEC}
-        db["guild_blacklist"] = {k: v for k, v in db.get("guild_blacklist", {}).items() if now - float(v.get("ts") or 0) < 14 * 86400}
+        db["guild_blacklist"] = {}
+        db["manual_blacklist"] = {}
         db["banned_blacklist"] = {k: v for k, v in db.get("banned_blacklist", {}).items() if now - float(v.get("ts") or 0) < 7 * 86400}
-        mbl = db.setdefault("manual_blacklist", {})
-        for dk, dv in DEFAULT_MANUAL_BLACKLIST.items():
-            mbl.setdefault(dk, dict(dv))
         # Чистим targets от протухших, уже отправленных и заблокированных (гильдии/баны/отказы/14д-кулдаун)
         sent_tr = db.get("sent_trades", {})
         db["targets"] = {
@@ -1419,7 +1403,31 @@ async def sync_declined_users_from_public_trades(
             log_debug("[DECLINED SYNC] Инвентарь пуст — пропускаю проверку.")
             return False
 
-        if TRADE_CHECK_COOKIES_FILE.exists():
+        # v91.0: прямая авторизация по access_token из секрета SENKURO_TRADE_CHECK (без sso.senkuro.org и капчи!)
+        raw_tc = (SENKURO_TRADE_CHECK_RAW or "").strip()
+        is_token_mode = bool(raw_tc) and (":" not in raw_tc or raw_tc.lower().startswith("access_token="))
+        if is_token_mode:
+            clean_tc_tok = raw_tc.split("=", 1)[1].strip() if raw_tc.lower().startswith("access_token=") else raw_tc
+            clean_tc_tok = clean_tc_tok.strip('"').strip("'").strip()
+            await ctx.add_cookies([
+                {
+                    "name": "access_token",
+                    "value": clean_tc_tok,
+                    "domain": ".senkuro.com",
+                    "path": "/",
+                    "secure": True,
+                    "sameSite": "Lax",
+                },
+                {
+                    "name": "access_token",
+                    "value": clean_tc_tok,
+                    "domain": "senkuro.com",
+                    "path": "/",
+                    "secure": True,
+                    "sameSite": "Lax",
+                },
+            ])
+        elif TRADE_CHECK_COOKIES_FILE.exists():
             try:
                 saved_ck = json.loads(TRADE_CHECK_COOKIES_FILE.read_text(encoding="utf-8"))
                 if isinstance(saved_ck, list) and saved_ck:
@@ -1462,6 +1470,20 @@ async def sync_declined_users_from_public_trades(
 
         # Всегда проверяем реальную авторизацию (кнопка «Войти» в шапке), т.к. вкладка «Отклонённые» видна и гостям!
         if await _is_guest_page(page):
+            if is_token_mode:
+                log_debug(f"[DECLINED SYNC TOKEN EXPIRED] Токен в SENKURO_TRADE_CHECK не сработал (url={page.url}).")
+                st_tc = load_auto_state()
+                if time.time() - float(st_tc.get("trade_check_token_warned_ts") or 0) > 24 * 3600:
+                    st_tc["trade_check_token_warned_ts"] = time.time()
+                    save_auto_state(st_tc)
+                    send_tg_message(
+                        "⚠️ <b>Токен проверочного аккаунта Senkuro устарел!</b>\n"
+                        "Обновите секрет <code>SENKURO_TRADE_CHECK</code> на GitHub (вставьте новый <code>access_token</code> проверочного аккаунта), "
+                        "чтобы снова работала проверка отклонённых обменов.\n"
+                        "<i>Основные авто-обмены продолжают работать в штатном режиме (7-дневный кулдаун активен).</i>",
+                        add_keyboard=True,
+                    )
+                return False
             if not await _login_trade_check_account(page, ctx):
                 log_debug(f"[DECLINED SYNC] Не удалось войти под SENKURO_TRADE_CHECK (url={page.url}).")
                 return False
@@ -1607,7 +1629,7 @@ async def sync_declined_users_from_public_trades(
         log_debug(
             f"[DECLINED SYNC] mode={mode_tag} src={source_used} checked={total_checked} "
             f"added=+{total_added} skipped_auto={total_skipped} stop={stop_reason} "
-            f"(30д-список: {len(db.get('declined_users', {}))}, seen: {len(db.get('declined_seen', {}))}){diag_extra}"
+            f"(14д-список: {len(db.get('declined_users', {}))}, seen: {len(db.get('declined_seen', {}))}){diag_extra}"
         )
         return total_checked > 0 or total_added > 0
     except Exception as e:
@@ -1624,20 +1646,7 @@ async def check_owner_profile_and_card(page: Page, owner_slug: str, card_slug: s
         await asyncio.sleep(random.uniform(1.4, 2.0))
         prof_chk = await page.evaluate(
             """() => {
-                // 1. Проверка гильдии
-                let guild = '';
-                const links = Array.from(document.querySelectorAll('a[href*="/guilds/"], a[href*="/guild/"]'));
-                for (const a of links) {
-                    if (a.closest('header, nav, footer')) continue;
-                    const href = (a.getAttribute('href') || '').trim();
-                    const txt = (a.textContent || '').trim();
-                    if (/^\\/?guilds?\\/?$/i.test(href) || txt.toLowerCase() === 'гильдии' || txt.toLowerCase() === 'guilds') continue;
-                    if (/\\/guilds?\\/[^/?#]{2,}/i.test(href)) {
-                        guild = (txt || href).slice(0, 50);
-                        break;
-                    }
-                }
-                if (guild) return {guild, banned: '', redIcon: null};
+                // Фильтр гильдий снят в v91.0 — проверяем только бан на сайте
 
                 // 2. Прямая проверка бана по атрибутам / тексту
                 const banRe = /пользователь забанен|забанен за нарушение|account is banned|user is banned/i;
@@ -1675,11 +1684,7 @@ async def check_owner_profile_and_card(page: Page, owner_slug: str, card_slug: s
                 return {guild: '', banned: '', redIcon};
             }"""
         )
-        guild_info = (prof_chk or {}).get("guild") or ""
-        if guild_info:
-            db["guild_blacklist"][low_slug] = {"guild": str(guild_info), "ts": time.time()}
-            log_debug(f"[SCAN SKIP GUILD] {owner_slug} ({guild_info}) -> в чёрный список.")
-            return False, None
+        # Фильтр гильдий снят в v91.0
 
         ban_reason = (prof_chk or {}).get("banned") or ""
         if not ban_reason and (prof_chk or {}).get("redIcon"):
@@ -1828,7 +1833,7 @@ async def scan_cards_batch_into_db(
                                 "verified_at": time.time(),
                             }
                             stats["new_targets"] += 1
-                            log_debug(f"[TARGET FOUND] {o_slug} (без гильдии) -> {c_info.get('rank')} «{c_info.get('name')}» ({net_p:.2f} чистыми)")
+                            log_debug(f"[TARGET FOUND] {o_slug} -> {c_info.get('rank')} «{c_info.get('name')}» ({net_p:.2f} чистыми)")
                         await asyncio.sleep(random.uniform(0.7, 1.2))
                     save_trade_db(db)
             finally:
@@ -2741,9 +2746,9 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
                     db["sent_trades"][t_key] = now_sent2
                     u_slug = t_obj["user_slug"]
                     u_low_sent = str(u_slug).strip().lower()
-                db.setdefault("sent_users", {})[u_low_sent] = now_sent2
-                for _tk in [k for k, v in list(db.get("targets", {}).items()) if str((v or {}).get("user_slug") or "").strip().lower() == u_low_sent]:
-                    db["targets"].pop(_tk, None)
+                    db.setdefault("sent_users", {})[u_low_sent] = now_sent2
+                    for _tk in [k for k, v in list(db.get("targets", {}).items()) if str((v or {}).get("user_slug") or "").strip().lower() == u_low_sent]:
+                        db["targets"].pop(_tk, None)
                     u_link = f"<a href='https://senkuro.com/users/{u_slug}'>{u_slug}</a>"
                     net_p = float(t_obj.get("net_price") or 0)
                     est_prof = net_p - bp2["cost"]
@@ -2794,7 +2799,7 @@ async def run_auto_trade_wave(manual_trigger: bool = False) -> None:
     # 6. Проверка вкладки «Отклонённые» ПОСЛЕ отправки волны (бесплатный Opera VPN, 0 байт UA-прокси)
     declined_updated = False
     if not STOP_FLAG:
-        if ":" not in SENKURO_TRADE_CHECK_RAW:
+        if not SENKURO_TRADE_CHECK_RAW:
             log_debug("[DECLINED SYNC] Секрет SENKURO_TRADE_CHECK не задан — пропускаю проверку отклонённых.")
         else:
             decl_pool = LightweightProxyPool()
@@ -3340,7 +3345,7 @@ async def poller_loop(q: asyncio.Queue, deadline: float) -> None:
         if init_u:
             offset = int(init_u[-1]["update_id"]) + 1
             write_tg_offset(offset)
-    log_debug(f"[DAEMON READY] Senkuro Auto-Trade {APP_VERSION_TAG} запущен (UA_PROXY={'OK' if UKRAINE_PROXY_RAW else 'NO'}, TOKEN={'OK' if SENKURO_MAIN_TOKEN else 'NO'}, TRADE_CHECK={'OK' if ':' in SENKURO_TRADE_CHECK_RAW else 'NO'}).")
+    log_debug(f"[DAEMON READY] Senkuro Auto-Trade {APP_VERSION_TAG} запущен (UA_PROXY={'OK' if UKRAINE_PROXY_RAW else 'NO'}, TOKEN={'OK' if SENKURO_MAIN_TOKEN else 'NO'}, TRADE_CHECK={'OK' if SENKURO_TRADE_CHECK_RAW else 'NO'}).")
     if os.environ.get("GH_EVENT_NAME") in ("push", "workflow_dispatch") and os.environ.get("IS_CONTINUATION_JOB") != "true":
         send_tg_message(
             f"🟢 <b>Senkuro Auto-Trade {APP_VERSION_TAG} запущен (24/7 эстафета)!</b>\n"
