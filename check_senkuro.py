@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Senkuro Smart Auto-Trade & Bank Assistant v93.0
+Senkuro Smart Auto-Trade & Bank Assistant v94.0
 -----------------------------------------------
 - Рабочее окно авто-обменов: 09:00–18:00 по Киеву (ZoneInfo("Europe/Kyiv"), авто зимнее/летнее время).
 - Ультра-экономный расход украинского резидентского прокси (< 0.5 МБ/день):
@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v93.0"
+APP_VERSION_TAG = "v94.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -1802,28 +1802,36 @@ async def scan_cards_batch_into_db(
                     pg = pages[idx_c % len(pages)]
                     db["scanned_cards"][c_slug] = time.time()
 
-                    # Защита от устаревшего SenkuTools (v93.0): сверяем живую цену карты на сайте DAO по имени + тайтлу (кэш 12ч, v=2)
+                    # Защита от устаревшего SenkuTools (v94.0): сверяем живую цену карты на сайте DAO по имени + тайтлу (кэш 12ч, v=3)
                     c_key_low = c_slug.lower()
                     cached_dao = dao_cache.get(c_key_low)
                     if (
                         isinstance(cached_dao, dict)
-                        and cached_dao.get("v") == 2
+                        and cached_dao.get("v") == 3
                         and (time.time() - float(cached_dao.get("ts") or 0)) < 12 * 3600
                     ):
                         live_dao_net = cached_dao.get("net_dao")
                     else:
-                        dao_res = await fetch_dao_price_for_card(
-                            dao_page,
-                            str(c_info.get("name") or ""),
-                            str(c_info.get("rank") or ""),
-                            manga_title=str(c_info.get("manga") or ""),
-                        )
+                        dao_had_err = False
+                        dao_res = None
+                        try:
+                            dao_res = await fetch_dao_price_for_card(
+                                dao_page,
+                                str(c_info.get("name") or ""),
+                                str(c_info.get("rank") or ""),
+                                manga_title=str(c_info.get("manga") or ""),
+                                raise_on_error=True,
+                            )
+                        except Exception as e_dao_guard:
+                            dao_had_err = True
+                            log_debug(f"[DAO PRICE WARN] {c_info.get('name')} ({c_info.get('rank')}): {e_dao_guard}")
                         if dao_res:
                             live_dao_raw, live_dao_net = dao_res
-                            dao_cache[c_key_low] = {"raw": live_dao_raw, "net_dao": live_dao_net, "ts": time.time(), "v": 2}
+                            dao_cache[c_key_low] = {"raw": live_dao_raw, "net_dao": live_dao_net, "ts": time.time(), "v": 3}
                         else:
                             live_dao_net = None
-                            dao_cache[c_key_low] = {"raw": None, "net_dao": None, "ts": time.time(), "v": 2}
+                            if not dao_had_err:
+                                dao_cache[c_key_low] = {"raw": None, "net_dao": None, "ts": time.time(), "v": 3}
 
                     if live_dao_net is None or float(live_dao_net) < min_net or float(live_dao_net) > max_net:
                         log_debug(
@@ -1953,7 +1961,8 @@ async def cancel_stale_outgoing_trades_morning() -> int:
 
 
 def _dao_norm_ns(s: str) -> str:
-    return re.sub(r'[\s\-–—·.,\'"`!?:;()\[\]«»]+', "", str(s or "").lower().replace("ё", "е"))
+    s_clean = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", str(s or ""))
+    return re.sub(r'[\s\-–—·.,\'"`!?:;()\[\]«»]+', "", s_clean.lower().replace("ё", "е"))
 
 
 def _dao_is_alt_name(name: str) -> bool:
@@ -2036,22 +2045,24 @@ async def fetch_dao_price_for_card(
     char_name: str,
     rank: str,
     manga_title: str = "",
+    raise_on_error: bool = False,
 ) -> Optional[tuple[float, float]]:
     """
     Читает официальную цену выкупа карты на https://trading-platform-manga.xyz/cards (раздел Карточки, БЕЗ логина).
-    v93.0:
+    v94.0:
+    - Исправлены raw JS-строки в Page.evaluate (проверено через node --check).
     - Строго отсекает варианты «(Альт)» / «Alt», если в искомом имени нет «Альт».
-    - Учитывает тайтл (`manga_title` из SenkuTools), чтобы не хватать тёзок из других тайтлов (например, «Сесилия»).
-    - Перебирает слитные/раздельные варианты имени («Шин Ю Сын» -> «Шин Юсын»), если предыдущий вариант дал только чужой (Альт) или не тот тайтл.
+    - Учитывает тайтл (`manga_title` из SenkuTools), чтобы не хватать тёзок из других тайтлов.
+    - Перебирает слитные/раздельные варианты имени («Шин Ю Сын» -> «Шин Юсын»).
     Возвращает (грязная_цена, чистая_цена_x0.90) или None.
     """
     from urllib.parse import quote_plus
 
-    raw_name = str(char_name or "").strip()
+    raw_name = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", str(char_name or "")).strip()
     want_alt = _dao_is_alt_name(raw_name)
     clean_name = re.sub(r"\s*\([^)]*\)\s*", " ", raw_name).strip()
     rank_up = str(rank or "").strip().upper()
-    target_title = str(manga_title or "").strip()
+    target_title = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", str(manga_title or "")).strip()
     if not clean_name or not rank_up:
         return None
     char_low = clean_name.lower()
@@ -2101,8 +2112,8 @@ async def fetch_dao_price_for_card(
         for _ in range(10):
             await asyncio.sleep(0.35)
             found = await dao_page.evaluate(
-                """([targetName, targetNs]) => {
-                    const normNs = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/[\s\-–—·.,'"`!?:;()\[\]«»]+/g, '');
+                r"""([targetName, targetNs]) => {
+                    const normNs = (s) => (s || '').replace(/[\u200b\u200c\u200d\ufeff]/g, '').toLowerCase().replace(/ё/g, 'е').replace(/[\s\-–—·.,'"`!?:;()\[\]«»]+/g, '');
                     const low = targetName.toLowerCase().trim();
                     const inp = document.querySelector('input');
                     if (!inp) return [];
@@ -2174,10 +2185,8 @@ async def fetch_dao_price_for_card(
             t_name = str(cand.get("titleName") or "").strip()
             if not c_name:
                 continue
-            # Жёстко отсекаем «(Альт)» / «Alt», если мы не ищем альт-версию
             if (not want_alt) and _dao_is_alt_name(c_name):
                 continue
-            # Если знаем тайтл карты из SenkuTools — отсекаем чужие тайтлы (чтобы не путать тёзок вроде «Сесилия»)
             t_score = _dao_title_match_score(t_name, target_title)
             if target_title and t_score < 1:
                 continue
@@ -2243,8 +2252,7 @@ async def fetch_dao_price_for_card(
                 if not direct_sn:
                     direct_sn = await dao_page.evaluate("() => (document.body.innerText || '').slice(0, 200)")
 
-        # 3.5. КЛЮЧЕВОЙ ШАГ: ищем дубли-варианты имени внутри нужного тайтла без пробелов/дефисов/ё
-        # Если в выпадашке не нашли совпадение, пробуем напрямую известный тайтл из SenkuTools!
+        # 3.5. Ищем дубли-варианты имени внутри нужного тайтла без пробелов/дефисов/ё
         if target_title and target_title not in titles_seen:
             titles_seen.append(target_title)
         for t_name in titles_seen[:2]:
@@ -2254,8 +2262,8 @@ async def fetch_dao_price_for_card(
             for _ in range(10):
                 await asyncio.sleep(0.4)
                 alt_chars = await dao_page.evaluate(
-                    """([targetNs, wantAlt]) => {
-                        const normNs = (s) => (s || '').toLowerCase().replace(/ё/g, 'е').replace(/[\s\-–—·.,'"`!?:;()\[\]«»]+/g, '');
+                    r"""([targetNs, wantAlt]) => {
+                        const normNs = (s) => (s || '').replace(/[\u200b\u200c\u200d\ufeff]/g, '').toLowerCase().replace(/ё/g, 'е').replace(/[\s\-–—·.,'"`!?:;()\[\]«»]+/g, '');
                         const isAlt = (s) => /(?:(^|[^а-яёa-z0-9])(альт|alt)($|[^а-яёa-z0-9]))/i.test(s || '');
                         const out = [];
                         const seen = new Set();
@@ -2293,6 +2301,8 @@ async def fetch_dao_price_for_card(
 
         log_debug(f"[DAO DEBUG MISS] {clean_name} [{target_title}] ({rank_up}) titles={titles_seen[:2]} checked={list(checked_pairs)[:4]} direct_sn={direct_sn[:150]!r}")
     except Exception as e:
+        if raise_on_error:
+            raise
         log_debug(f"[DAO PRICE WARN] {clean_name} ({rank_up}): {e}")
     finally:
         try:
