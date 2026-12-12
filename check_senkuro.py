@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Senkuro Smart Auto-Trade & Bank Assistant v91.0
+Senkuro Smart Auto-Trade & Bank Assistant v92.0
 -----------------------------------------------
 - Рабочее окно авто-обменов: 09:00–18:00 по Киеву (ZoneInfo("Europe/Kyiv"), авто зимнее/летнее время).
 - Ультра-экономный расход украинского резидентского прокси (< 0.5 МБ/день):
@@ -54,7 +54,7 @@ socket.getaddrinfo = _ipv4_only_getaddrinfo
 # 1. КОНФИГУРАЦИЯ
 # ==============================================================================
 
-APP_VERSION_TAG = "v91.0"
+APP_VERSION_TAG = "v92.0"
 APP_HEADER_VERSION = "2.2.1"
 GRAPHQL_API_URL = "https://api.senkuro.com/graphql"
 
@@ -477,6 +477,7 @@ def load_trade_db() -> dict[str, Any]:
         "sent_trades": {},       # "owner_slug|card_slug" -> ts (не шлём повторно 48 ч)
         "targets": {},
         "scanned_cards": {},
+        "dao_price_cache": {},
     }
     if TRADE_DB_FILE.exists():
         try:
@@ -538,6 +539,10 @@ def save_trade_db(db: dict[str, Any]) -> None:
     try:
         now = time.time()
         db["scanned_cards"] = {k: ts for k, ts in db.get("scanned_cards", {}).items() if now - float(ts or 0) < TARGET_TTL_SECONDS}
+        db["dao_price_cache"] = {
+            k: v for k, v in db.get("dao_price_cache", {}).items()
+            if isinstance(v, dict) and now - float(v.get("ts") or 0) < 12 * 3600
+        }
         db["sent_trades"] = {k: ts for k, ts in db.get("sent_trades", {}).items() if now - float(ts or 0) < 48 * 3600}
         db["sent_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("sent_users", {}).items() if now - float(ts or 0) < SENT_USER_COOLDOWN_SEC}
         db["declined_users"] = {str(k).strip().lower(): float(ts or 0) for k, ts in db.get("declined_users", {}).items() if now - float(ts or 0) < DECLINED_USER_COOLDOWN_SEC}
@@ -1778,18 +1783,53 @@ async def scan_cards_batch_into_db(
         async with async_playwright() as pw:
             browser = await launch_browser(pw)
             contexts, pages = [], []
+            dao_ctx = None
+            dao_page = None
             try:
                 for i in range(max(1, len(proxies))):
                     p_cfg = {"server": proxies[i]} if i < len(proxies) else None
                     ctx = await browser.new_context(proxy=p_cfg, viewport={"width": 1280, "height": 800})
                     contexts.append(ctx)
                     pages.append(await ctx.new_page())
+                # Отдельная прямая вкладка для быстрой проверки живой цены DAO (0 байт UA-прокси)
+                dao_ctx = await browser.new_context(viewport={"width": 1280, "height": 800})
+                dao_page = await dao_ctx.new_page()
+                dao_cache = db.setdefault("dao_price_cache", {})
 
                 for idx_c, (c_slug, c_info, net_p) in enumerate(batch):
                     if STOP_FLAG or stats["new_targets"] >= stop_when_found:
                         break
                     pg = pages[idx_c % len(pages)]
                     db["scanned_cards"][c_slug] = time.time()
+
+                    # Защита от устаревшего SenkuTools (v92.0): сверяем живую цену карты на сайте DAO (кэш 12ч)
+                    c_key_low = c_slug.lower()
+                    cached_dao = dao_cache.get(c_key_low)
+                    if isinstance(cached_dao, dict) and (time.time() - float(cached_dao.get("ts") or 0)) < 12 * 3600:
+                        live_dao_net = cached_dao.get("net_dao")
+                    else:
+                        dao_res = await fetch_dao_price_for_card(
+                            dao_page,
+                            str(c_info.get("name") or ""),
+                            str(c_info.get("rank") or ""),
+                        )
+                        if dao_res:
+                            live_dao_raw, live_dao_net = dao_res
+                            dao_cache[c_key_low] = {"raw": live_dao_raw, "net_dao": live_dao_net, "ts": time.time()}
+                        else:
+                            live_dao_net = None
+                            dao_cache[c_key_low] = {"raw": None, "net_dao": None, "ts": time.time()}
+
+                    if live_dao_net is None or float(live_dao_net) < min_net or float(live_dao_net) > max_net:
+                        log_debug(
+                            f"[DAO GUARD SKIP] {c_info.get('rank')} «{c_info.get('name')}»: "
+                            f"SenkuTools={net_p:.2f}, живой DAO={live_dao_net if live_dao_net is not None else 'нет'} "
+                            f"(нужно {min_net:.2f}–{max_net:.2f}) -> пропуск."
+                        )
+                        save_trade_db(db)
+                        continue
+                    # Используем гарантированную живую цену DAO как актуальную чистую цену цели
+                    net_p = float(live_dao_net)
                     stats["cards_scanned"] += 1
                     try:
                         await pg.goto(f"https://senkuro.com/cards/{c_slug}", wait_until="domcontentloaded", timeout=25000)
@@ -1837,6 +1877,11 @@ async def scan_cards_batch_into_db(
                         await asyncio.sleep(random.uniform(0.7, 1.2))
                     save_trade_db(db)
             finally:
+                if dao_ctx is not None:
+                    try:
+                        await dao_ctx.close()
+                    except Exception:
+                        pass
                 for ctx in contexts:
                     try:
                         await ctx.close()
